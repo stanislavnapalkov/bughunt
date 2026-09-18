@@ -1,6 +1,6 @@
 {
   "name": "bughunt",
-  "version": "0.4.0",
+  "version": "0.6.0",
   "private": true,
   "type": "module",
   "engines": {
@@ -9,9 +9,10 @@
   "scripts": {
     "start": "node server/index.mjs",
     "test": "node --test",
-    "check": "node --check server/index.mjs && node --check server/crawler.mjs && node --check server/security.mjs && node --check server/database.mjs && node --check server/identity.mjs && node --check dist/app.js"
+    "check": "node --check server/index.mjs && node --check server/crawler.mjs && node --check server/security.mjs && node --check server/database.mjs && node --check server/identity.mjs && node --check server/auth.mjs && node --check dist/app.js"
   },
   "dependencies": {
+    "@supabase/supabase-js": "^2.116.0",
     "pg": "^8.16.3",
     "playwright": "1.63.0"
   }

@@ -26,7 +26,15 @@
       <a href="#battle">Battle</a>
       <a href="#pricing">Pricing</a>
     </nav>
-    <button class="button button-quiet" type="button" data-scroll-scan>Run a scan</button>
+    <div class="header-actions">
+      <button class="button button-quiet" id="authOpen" type="button">Sign in</button>
+      <div class="account-controls" id="accountControls" hidden>
+        <span id="accountEmail"></span>
+        <button class="button button-quiet" id="accountSettingsOpen" type="button">Account</button>
+        <button class="button button-quiet" id="logoutButton" type="button">Sign out</button>
+      </div>
+      <button class="button button-quiet run-scan-button" type="button" data-scroll-scan>Run a scan</button>
+    </div>
   </header>
 
   <main id="main">
@@ -152,6 +160,71 @@
     <p>Website quality, explained clearly.</p>
     <p>© <span id="year"></span> BugHunt</p>
   </footer>
+
+  <dialog class="auth-dialog" id="authDialog" aria-labelledby="authTitle">
+    <div class="auth-dialog-head">
+      <div>
+        <p class="kicker">YOUR BUGHUNT ACCOUNT</p>
+        <h2 id="authTitle">Sign in</h2>
+      </div>
+      <button class="icon-button" id="authClose" type="button" aria-label="Close account dialog">×</button>
+    </div>
+    <p class="auth-copy" id="authCopy">Open your saved scans from any device.</p>
+    <form class="auth-form" id="authForm">
+      <label id="displayNameField" hidden>Display name
+        <input id="authDisplayName" name="displayName" type="text" autocomplete="name" maxlength="80">
+      </label>
+      <label>Email
+        <input id="authEmail" name="email" type="email" autocomplete="email" maxlength="254" required>
+      </label>
+      <label id="passwordField">Password
+        <input id="authPassword" name="password" type="password" autocomplete="current-password" minlength="15" maxlength="128" required>
+      </label>
+      <p class="auth-message" id="authMessage" aria-live="polite"></p>
+      <button class="button button-primary" id="authSubmit" type="submit">Sign in</button>
+    </form>
+    <button class="auth-switch" id="authSwitch" type="button">New to BugHunt? Create an account</button>
+    <button class="auth-switch" id="forgotPassword" type="button">Forgot password?</button>
+  </dialog>
+
+  <dialog class="auth-dialog" id="resetDialog" aria-labelledby="resetTitle">
+    <div class="auth-dialog-head">
+      <div><p class="kicker">SECURE RECOVERY</p><h2 id="resetTitle">Set new password</h2></div>
+      <button class="icon-button" id="resetClose" type="button" aria-label="Close password reset dialog">×</button>
+    </div>
+    <p class="auth-copy">Use a unique passphrase of at least 15 characters. All existing sessions will be signed out.</p>
+    <form class="auth-form" id="resetForm">
+      <label>New password
+        <input id="resetPassword" type="password" autocomplete="new-password" minlength="15" maxlength="128" required>
+      </label>
+      <label>Confirm new password
+        <input id="resetPasswordConfirm" type="password" autocomplete="new-password" minlength="15" maxlength="128" required>
+      </label>
+      <p class="auth-message" id="resetMessage" aria-live="polite"></p>
+      <button class="button button-primary" type="submit">Update password</button>
+    </form>
+  </dialog>
+
+  <dialog class="auth-dialog" id="accountDialog" aria-labelledby="accountTitle">
+    <div class="auth-dialog-head">
+      <div><p class="kicker">PRIVATE SETTINGS</p><h2 id="accountTitle">Your account</h2></div>
+      <button class="icon-button" id="accountClose" type="button" aria-label="Close account settings">×</button>
+    </div>
+    <p class="auth-copy">Projects, URLs, scans, reports, and settings are authorized to this account on the server.</p>
+    <div class="account-panel">
+      <span>Email</span><strong id="settingsEmail"></strong>
+    </div>
+    <button class="button button-secondary account-action" id="logoutAllButton" type="button">Sign out on all devices</button>
+    <div class="danger-zone">
+      <p class="kicker">DANGER ZONE</p>
+      <p>Deleting your account permanently removes its projects, scans, reports, and settings.</p>
+      <label>Current password
+        <input id="deletePassword" type="password" autocomplete="current-password" maxlength="128">
+      </label>
+      <p class="auth-message" id="deleteMessage" aria-live="polite"></p>
+      <button class="button button-danger" id="deleteAccountButton" type="button">Delete account permanently</button>
+    </div>
+  </dialog>
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
   <script src="./app.js" defer></script>

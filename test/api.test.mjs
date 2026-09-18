@@ -20,6 +20,17 @@ test('serves health and rejects private scan targets', async () => {
     const health = await fetch(`http://127.0.0.1:${port}/health`);
     assert.equal(health.status, 200);
     assert.deepEqual(await health.json(), { status: 'ok', activeScans: 0, database: 'disabled' });
+    const session = await fetch(`http://127.0.0.1:${port}/api/auth/session`);
+    assert.equal(session.status, 200);
+    assert.deepEqual(await session.json(), { configured: false, accountDeletionConfigured: false, authenticated: false, user: null });
+    assert.match(session.headers.get('set-cookie') || '', /^bughunt_session=/);
+    const logout = await fetch(`http://127.0.0.1:${port}/api/auth/logout`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+    assert.equal(logout.status, 200);
+    assert.match(logout.headers.get('set-cookie') || '', /bughunt_access=.*Max-Age=0/);
+    const crossSiteLogout = await fetch(`http://127.0.0.1:${port}/api/auth/logout`, {
+      method: 'POST', headers: { 'content-type': 'application/json', origin: 'https://attacker.example', 'sec-fetch-site': 'cross-site' }, body: '{}'
+    });
+    assert.equal(crossSiteLogout.status, 403);
     const history = await fetch(`http://127.0.0.1:${port}/api/history`);
     assert.equal(history.status, 503);
     assert.match(history.headers.get('set-cookie') || '', /^bughunt_session=/);

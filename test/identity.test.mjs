@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { resolveIdentity } from '../server/identity.mjs';
+import { resolveIdentity, rotateIdentity } from '../server/identity.mjs';
 
 function request(cookie = '') {
   return { headers: { cookie, 'x-forwarded-proto': 'https' }, socket: { encrypted: false } };
@@ -23,4 +23,11 @@ test('rejects a modified anonymous session signature', () => {
   const second = resolveIdentity(request(changed));
   assert.equal(second.isNew, true);
   assert.notEqual(second.userId, first.userId);
+});
+
+test('rotates the anonymous identity after account authentication', () => {
+  const first = resolveIdentity(request());
+  const rotated = rotateIdentity(request(first.cookie.split(';')[0]));
+  assert.notEqual(rotated.userId, first.userId);
+  assert.match(rotated.cookie, /HttpOnly; SameSite=Lax; Secure/);
 });

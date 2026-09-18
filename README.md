@@ -1,4 +1,4 @@
-# BugHunt — Playwright crawler with PostgreSQL history
+# BugHunt — Playwright crawler with PostgreSQL history and accounts
 
 BugHunt is now a working full-stack website quality scanner. The Node API opens public pages in Chromium, crawls same-origin links, and returns a prioritized report to the responsive front end.
 
@@ -25,7 +25,9 @@ npm start
 
 Open `http://localhost:3000`. Health check: `GET /health`. Scan endpoint: `POST /api/scan` with JSON `{ "url": "https://example.com" }`.
 
-When `DATABASE_URL` is configured, scan jobs and results are normalized into PostgreSQL and can be reopened at `/?report=<scan-id>` or fetched from `GET /api/reports/<scan-id>`. `GET /api/history` returns the current anonymous user's scan history. Repeated scans of a project automatically include score deltas plus new, resolved, and unchanged issue counts.
+When `DATABASE_URL` is configured, scan jobs and results are normalized into PostgreSQL. `GET /api/history` only returns records owned by the server-resolved identity. `GET /api/reports/<scan-id>` also requires ownership unless the request carries an explicit high-entropy share token issued by the owner. A scan UUID by itself is not authorization. Repeated scans of a project automatically include score deltas plus new, resolved, and unchanged issue counts.
+
+When `SUPABASE_URL` and `SUPABASE_ANON_KEY` are configured, visitors can register by email, confirm the address, sign in, recover a password, and sign out globally. Auth access and refresh tokens are kept in `HttpOnly`, `SameSite=Lax`, secure cookies. The first successful sign-in automatically transfers scans created in the same browser into the account. Account deletion requires the current password and a server-only `SUPABASE_SERVICE_ROLE_KEY`; it removes the Supabase identity and application-owned data.
 
 The schema is created automatically at startup and includes `users`, `projects`, `scans`, `scanned_pages`, `issues`, `subscriptions`, and `usage_events`. Scans move through `queued`, `running`, `completed`, and `failed` states. Row Level Security is enabled on every application table so a Supabase public API key cannot read server-owned data.
 
@@ -55,14 +57,27 @@ Copy `.env.example` to `.env` and adjust:
 - `DATABASE_POOL_SIZE` — PostgreSQL connection-pool size, capped at 10
 - `REPORT_RETENTION_DAYS` — saved-report lifetime, from 1 to 365 days
 - `SESSION_SECRET` — long random value used to sign anonymous-user cookies; required for stable history across deploys
+- `SUPABASE_URL` — Supabase project URL from Project Settings → API
+- `SUPABASE_ANON_KEY` — Supabase publishable/anon key; never use the service-role key here
+- `SUPABASE_SERVICE_ROLE_KEY` — server-only secret required for permanent account deletion; never expose it in HTML, browser JavaScript, screenshots, or a repository
+- `APP_BASE_URL` — canonical HTTPS deployment origin used in confirmation, recovery, and secure report links
+
+In Supabase Authentication, enable the Email provider and **Confirm email**. Set URL Configuration → Site URL and Redirect URLs to the exact `APP_BASE_URL` (for example `https://bughunt-8qrk.onrender.com`). Recovery and confirmation links return to that allowlisted origin.
 
 ## Security controls included
 
 - DNS resolution and private/reserved IP blocking for the target and every browser request
 - HTTP/HTTPS-only URLs; credentials in URLs are rejected
-- 16 KB request-body limit, URL-length limit, scan concurrency cap, and per-IP rate limiting
+- 16 KB request-body limit, URL-length limit, scan concurrency cap, and per-IP authentication throttling
 - Isolated browser context per scan and a non-root Docker user
 - Escaped rendering with `textContent`, restrictive CSP, clickjacking protection, and no third-party scripts
+- Server-mediated Supabase Auth, HttpOnly/Secure/SameSite cookies, origin and Fetch Metadata checks, generic recovery responses, and anonymous-history migration
+- 15–128 character passphrases without composition rules; existing sessions are globally revoked after password recovery
+- Object-level authorization on history and reports; owner-issued share tokens are stored only as SHA-256 hashes and can be revoked
+- Re-authentication before permanent account deletion, plus cascading deletion of projects, scans, pages, issues, subscriptions, settings, and usage records
+- HSTS, restrictive CSP, COOP/CORP, clickjacking defense, MIME-sniffing protection, and no third-party browser scripts
+
+The implementation follows the practical controls in the OWASP Authentication, Forgot Password, Session Management, CSRF, and IDOR guidance, plus CISA Secure by Design principles. Before a broad production launch, add phishing-resistant MFA/passkeys, a distributed rate limiter, security-event alerting, dependency scanning, backup/deletion verification, and independent penetration testing.
 
 For an internet-scale commercial service, run browser workers in disposable sandboxed containers, add a durable queue and distributed rate limiter, and store scan jobs/results in a database rather than process memory.
 
@@ -72,7 +87,8 @@ For an internet-scale commercial service, run browser workers in disposable sand
 - `server/crawler.mjs` — Playwright browser agent and scoring
 - `server/security.mjs` — URL, DNS, origin, and SSRF protections
 - `server/database.mjs` — PostgreSQL schema, lifecycle persistence, history, and regression comparison
-- `server/identity.mjs` — signed anonymous session identity, ready to be replaced by account authentication
+- `server/identity.mjs` — signed anonymous session identity
+- `server/auth.mjs` — Supabase account sessions and anonymous-to-account migration
 - `dist/` — responsive front end
 - `test/` — security-focused unit tests
 - `Dockerfile` — production container

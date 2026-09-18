@@ -4,7 +4,8 @@ import { createServer } from 'node:http';
 import { extname, join, normalize } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { closeBrowser, scanWebsite } from './crawler.mjs';
-import { closeDatabase, completeScan, databaseStatus, failScan, getHistory, getReport, initDatabase, queueScan, startScan } from './database.mjs';
+import { closeDatabase, completeScan, createReportShare, databaseStatus, failScan, getHistory, getReport, initDatabase, queueScan, revokeReportShare, startScan } from './database.mjs';
+import { accountDeletionStatus, authenticationStatus, clearAuthCookies, deleteAccount, importSession, requestPasswordRecovery, resolveActor, signIn, signOutCurrent, signOutEverywhere, signUp, updateRecoveredPassword } from './auth.mjs';
 import { resolveIdentity } from './identity.mjs';
 import { assertPublicUrl, isAllowedOrigin } from './security.mjs';
 
@@ -17,16 +18,21 @@ const rateLimit = Number(process.env.RATE_LIMIT_PER_MINUTE || 8);
 const timeout = Number(process.env.NAVIGATION_TIMEOUT_MS || 25000);
 const allowedOrigins = (process.env.ALLOWED_ORIGINS || '').split(',').map((value) => value.trim()).filter(Boolean);
 const apiToken = process.env.API_TOKEN || '';
+const appBaseUrl = (process.env.APP_BASE_URL || '').trim().replace(/\/$/, '');
 const requests = new Map();
+const authRequests = new Map();
 let activeScans = 0;
 
 const types = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon' };
 const securityHeaders = {
   'x-content-type-options': 'nosniff',
   'x-frame-options': 'DENY',
+  'strict-transport-security': 'max-age=31536000; includeSubDomains',
+  'cross-origin-opener-policy': 'same-origin',
+  'cross-origin-resource-policy': 'same-origin',
   'referrer-policy': 'strict-origin-when-cross-origin',
   'permissions-policy': 'camera=(), microphone=(), geolocation=()',
-  'content-security-policy': "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+  'content-security-policy': "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; upgrade-insecure-requests"
 };
 
 function sendJson(response, status, payload, origin = '', extraHeaders = {}) {
@@ -44,6 +50,33 @@ function rateLimited(ip) {
   recent.push(now);
   requests.set(ip, recent);
   return recent.length > rateLimit;
+}
+
+function authRateLimited(ip) {
+  const now = Date.now();
+  const recent = (authRequests.get(ip) || []).filter((time) => now - time < 10 * 60_000);
+  recent.push(now);
+  authRequests.set(ip, recent);
+  return recent.length > 12;
+}
+
+function validEmail(value) {
+  return typeof value === 'string' && value.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value);
+}
+
+function authErrorMessage(error) {
+  const message = error instanceof Error ? error.message : 'Authentication failed.';
+  return message.replace(/supabase/gi, 'authentication service').slice(0, 240);
+}
+
+function sameOriginJsonMutation(request, requestUrl, originAllowed) {
+  if (!originAllowed) return false;
+  const origin = String(request.headers.origin || '');
+  const fetchSite = String(request.headers['sec-fetch-site'] || '');
+  const contentType = String(request.headers['content-type'] || '').toLowerCase();
+  if (origin && origin !== requestUrl.origin) return false;
+  if (fetchSite === 'cross-site') return false;
+  return contentType.startsWith('application/json');
 }
 
 async function readJson(request) {
@@ -67,7 +100,8 @@ async function serveStatic(pathname, response) {
   try {
     const info = await stat(file);
     if (!info.isFile()) return false;
-    response.writeHead(200, { ...securityHeaders, 'content-type': types[extname(file)] || 'application/octet-stream', 'cache-control': file.endsWith('index.html') ? 'no-cache' : 'public, max-age=3600' });
+    const revalidate = file.endsWith('index.html') || file.endsWith('app.js') || file.endsWith('styles.css');
+    response.writeHead(200, { ...securityHeaders, 'content-type': types[extname(file)] || 'application/octet-stream', 'cache-control': revalidate ? 'no-cache' : 'public, max-age=3600' });
     createReadStream(file).pipe(response);
     return true;
   } catch { return false; }
@@ -86,13 +120,113 @@ const server = createServer(async (request, response) => {
   }
   if (request.method === 'GET' && requestUrl.pathname === '/health') return sendJson(response, 200, { status: 'ok', activeScans, database: databaseStatus() });
 
+  if (request.method === 'GET' && requestUrl.pathname === '/api/auth/session') {
+    if (!originAllowed) return sendJson(response, 403, { error: 'Origin is not allowed.' });
+    try {
+      const actor = await resolveActor(request);
+      return sendJson(response, 200, { configured: authenticationStatus() === 'configured', accountDeletionConfigured: accountDeletionStatus(), authenticated: actor.authenticated, user: actor.user }, origin, { 'set-cookie': actor.cookies });
+    } catch (error) {
+      console.error('Could not resolve account session:', error.message);
+      return sendJson(response, 503, { error: 'Account session is temporarily unavailable.' }, origin);
+    }
+  }
+
+  if (request.method === 'POST' && (requestUrl.pathname === '/api/auth/signup' || requestUrl.pathname === '/api/auth/login')) {
+    if (!sameOriginJsonMutation(request, requestUrl, originAllowed)) return sendJson(response, 403, { error: 'Request is not allowed.' });
+    if (authRateLimited(clientIp(request))) return sendJson(response, 429, { error: 'Too many account attempts. Try again later.' }, origin);
+    if (databaseStatus() !== 'connected') return sendJson(response, 503, { error: 'Account storage is unavailable.' }, origin);
+    try {
+      const body = await readJson(request);
+      if (!validEmail(body.email)) return sendJson(response, 400, { error: 'Enter a valid email address.' }, origin);
+      if (typeof body.password !== 'string' || body.password.length < 15 || body.password.length > 128) {
+        return sendJson(response, 400, { error: 'Use a password or passphrase between 15 and 128 characters.' }, origin);
+      }
+      const result = requestUrl.pathname.endsWith('/signup')
+        ? await signUp(request, { email: body.email.trim().toLowerCase(), password: body.password, displayName: typeof body.displayName === 'string' ? body.displayName.trim().slice(0, 80) : '' })
+        : await signIn(request, { email: body.email.trim().toLowerCase(), password: body.password });
+      return sendJson(response, 200, { authenticated: result.authenticated, requiresConfirmation: Boolean(result.requiresConfirmation), user: result.user }, origin, { 'set-cookie': result.cookies });
+    } catch (error) {
+      console.warn('Account authentication attempt failed:', authErrorMessage(error));
+      const generic = requestUrl.pathname.endsWith('/login') ? 'Unable to sign in with those credentials.' : 'Unable to create the account. Check your email for an existing confirmation message.';
+      return sendJson(response, 400, { error: generic }, origin);
+    }
+  }
+
+  if (request.method === 'POST' && requestUrl.pathname === '/api/auth/logout') {
+    if (!sameOriginJsonMutation(request, requestUrl, originAllowed)) return sendJson(response, 403, { error: 'Request is not allowed.' });
+    await signOutCurrent(request).catch(() => {});
+    const identity = resolveIdentity(request);
+    return sendJson(response, 200, { authenticated: false }, origin, { 'set-cookie': [...clearAuthCookies(request), identity.cookie] });
+  }
+
+  if (request.method === 'POST' && requestUrl.pathname === '/api/auth/recover') {
+    if (!sameOriginJsonMutation(request, requestUrl, originAllowed)) return sendJson(response, 403, { error: 'Request is not allowed.' });
+    if (authRateLimited(clientIp(request))) return sendJson(response, 429, { error: 'Too many account attempts. Try again later.' }, origin);
+    try {
+      const body = await readJson(request);
+      if (validEmail(body.email)) await requestPasswordRecovery(body.email.trim().toLowerCase());
+    } catch (error) {
+      console.warn('Password recovery request failed:', authErrorMessage(error));
+    }
+    return sendJson(response, 200, { message: 'If that email is registered, a password recovery message will be sent.' }, origin);
+  }
+
+  if (request.method === 'POST' && requestUrl.pathname === '/api/auth/import-session') {
+    if (!sameOriginJsonMutation(request, requestUrl, originAllowed)) return sendJson(response, 403, { error: 'Request is not allowed.' });
+    try {
+      const body = await readJson(request);
+      const result = await importSession(request, { accessToken: body.accessToken, refreshToken: body.refreshToken });
+      return sendJson(response, 200, { authenticated: true, user: result.user }, origin, { 'set-cookie': result.cookies });
+    } catch {
+      return sendJson(response, 400, { error: 'The email link is invalid or expired.' }, origin);
+    }
+  }
+
+  if (request.method === 'POST' && requestUrl.pathname === '/api/auth/password') {
+    if (!sameOriginJsonMutation(request, requestUrl, originAllowed)) return sendJson(response, 403, { error: 'Request is not allowed.' });
+    try {
+      const body = await readJson(request);
+      if (typeof body.password !== 'string' || body.password.length < 15 || body.password.length > 128) {
+        return sendJson(response, 400, { error: 'Use a password or passphrase between 15 and 128 characters.' }, origin);
+      }
+      await updateRecoveredPassword(request, body.password);
+      const identity = resolveIdentity(request);
+      return sendJson(response, 200, { updated: true }, origin, { 'set-cookie': [...clearAuthCookies(request), identity.cookie] });
+    } catch {
+      return sendJson(response, 400, { error: 'Password could not be updated. Request a new recovery email.' }, origin);
+    }
+  }
+
+  if (request.method === 'POST' && requestUrl.pathname === '/api/auth/logout-all') {
+    if (!sameOriginJsonMutation(request, requestUrl, originAllowed)) return sendJson(response, 403, { error: 'Request is not allowed.' });
+    try { await signOutEverywhere(request); }
+    catch { return sendJson(response, 401, { error: 'Authentication is required.' }, origin, { 'set-cookie': clearAuthCookies(request) }); }
+    const identity = resolveIdentity(request);
+    return sendJson(response, 200, { authenticated: false }, origin, { 'set-cookie': [...clearAuthCookies(request), identity.cookie] });
+  }
+
+  if (request.method === 'DELETE' && requestUrl.pathname === '/api/account') {
+    if (!sameOriginJsonMutation(request, requestUrl, originAllowed)) return sendJson(response, 403, { error: 'Request is not allowed.' });
+    if (authRateLimited(clientIp(request))) return sendJson(response, 429, { error: 'Too many account attempts. Try again later.' }, origin);
+    try {
+      const actor = await resolveActor(request);
+      const body = await readJson(request);
+      if (typeof body.password !== 'string' || body.password.length > 128) return sendJson(response, 400, { error: 'Current password is required.' }, origin);
+      await deleteAccount(request, actor, body.password);
+      const identity = resolveIdentity(request);
+      return sendJson(response, 200, { deleted: true }, origin, { 'set-cookie': [...clearAuthCookies(request), identity.cookie] });
+    } catch {
+      return sendJson(response, 400, { error: 'Account deletion failed. Verify your current password and try again.' }, origin);
+    }
+  }
+
   if (request.method === 'GET' && requestUrl.pathname === '/api/history') {
     if (!originAllowed) return sendJson(response, 403, { error: 'Origin is not allowed.' });
-    const identity = resolveIdentity(request);
-    const headers = { 'set-cookie': identity.cookie };
-    if (databaseStatus() !== 'connected') return sendJson(response, 503, { error: 'History storage is unavailable.' }, origin, headers);
+    const actor = await resolveActor(request).catch(() => null);
+    const headers = actor ? { 'set-cookie': actor.cookies } : {};
+    if (databaseStatus() !== 'connected' || !actor) return sendJson(response, 503, { error: 'History storage is unavailable.' }, origin, headers);
     try {
-      const history = await getHistory(identity.userId, requestUrl.searchParams.get('limit'));
+      const history = await getHistory(actor.userId, requestUrl.searchParams.get('limit'));
       return sendJson(response, 200, { scans: history }, origin, headers);
     } catch {
       return sendJson(response, 503, { error: 'History is temporarily unavailable.' }, origin, headers);
@@ -104,35 +238,55 @@ const server = createServer(async (request, response) => {
     if (!originAllowed) return sendJson(response, 403, { error: 'Origin is not allowed.' });
     if (databaseStatus() !== 'connected') return sendJson(response, 503, { error: 'Report storage is unavailable.' }, origin);
     try {
-      const saved = await getReport(reportMatch[1]);
-      return saved ? sendJson(response, 200, saved, origin) : sendJson(response, 404, { error: 'Report not found.' }, origin);
+      const actor = await resolveActor(request);
+      const saved = await getReport(reportMatch[1], actor.userId, requestUrl.searchParams.get('share') || '');
+      return saved ? sendJson(response, 200, saved, origin, { 'set-cookie': actor.cookies }) : sendJson(response, 404, { error: 'Report not found.' }, origin, { 'set-cookie': actor.cookies });
     } catch {
       return sendJson(response, 503, { error: 'Report storage is temporarily unavailable.' }, origin);
     }
   }
 
+  const shareMatch = requestUrl.pathname.match(/^\/api\/reports\/([0-9a-f-]{36})\/share$/i);
+  if ((request.method === 'POST' || request.method === 'DELETE') && shareMatch) {
+    if (!sameOriginJsonMutation(request, requestUrl, originAllowed)) return sendJson(response, 403, { error: 'Request is not allowed.' });
+    if (databaseStatus() !== 'connected') return sendJson(response, 503, { error: 'Report storage is unavailable.' }, origin);
+    try {
+      const actor = await resolveActor(request);
+      if (request.method === 'DELETE') {
+        const revoked = await revokeReportShare(shareMatch[1], actor.userId);
+        return revoked ? sendJson(response, 200, { revoked: true }, origin, { 'set-cookie': actor.cookies }) : sendJson(response, 404, { error: 'Report not found.' }, origin, { 'set-cookie': actor.cookies });
+      }
+      const token = await createReportShare(shareMatch[1], actor.userId);
+      if (!token) return sendJson(response, 404, { error: 'Report not found.' }, origin, { 'set-cookie': actor.cookies });
+      const baseUrl = /^https?:\/\//i.test(appBaseUrl) ? appBaseUrl : requestUrl.origin;
+      return sendJson(response, 200, { url: `${baseUrl}/?report=${shareMatch[1]}&share=${encodeURIComponent(token)}#scanner` }, origin, { 'set-cookie': actor.cookies });
+    } catch {
+      return sendJson(response, 503, { error: 'Report sharing is temporarily unavailable.' }, origin);
+    }
+  }
+
   if (request.method === 'POST' && requestUrl.pathname === '/api/scan') {
-    if (!originAllowed) return sendJson(response, 403, { error: 'Origin is not allowed.' });
+    if (!sameOriginJsonMutation(request, requestUrl, originAllowed)) return sendJson(response, 403, { error: 'Request is not allowed.' });
     if (apiToken && request.headers.authorization !== `Bearer ${apiToken}`) return sendJson(response, 401, { error: 'Authentication is required.' }, origin);
     if (rateLimited(clientIp(request))) return sendJson(response, 429, { error: 'Too many scans. Try again in a minute.' }, origin);
     if (activeScans >= maxConcurrent) return sendJson(response, 503, { error: 'All browser workers are busy. Try again shortly.' }, origin);
     let scanId = null;
     let scanContext = null;
-    let identity = null;
+    let actor = null;
     try {
       const body = await readJson(request);
       if (typeof body.url !== 'string' || body.url.length > 2048) return sendJson(response, 400, { error: 'A valid URL is required.' }, origin);
       const target = await assertPublicUrl(body.url);
-      identity = resolveIdentity(request);
+      actor = await resolveActor(request);
       scanId = crypto.randomUUID();
       const environment = {
-        crawlerVersion: '0.4.0',
+        crawlerVersion: '0.6.0',
         browser: 'Chromium via Playwright 1.63.0',
         viewport: { width: 390, height: 844, deviceScaleFactor: 2, mobile: true },
         node: process.version,
         platform: process.platform
       };
-      scanContext = await queueScan({ scanId, userId: identity.userId, sourceUrl: target.href, environment }).catch((error) => {
+      scanContext = await queueScan({ scanId, userId: actor.userId, sourceUrl: target.href, environment }).catch((error) => {
         console.error('Could not queue scan in PostgreSQL:', error.message);
         return null;
       });
@@ -144,11 +298,11 @@ const server = createServer(async (request, response) => {
         failScan(scanId, scanContext, error.message).catch(() => {});
         return false;
       });
-      return sendJson(response, 200, report, origin, { 'set-cookie': identity.cookie });
+      return sendJson(response, 200, report, origin, { 'set-cookie': actor.cookies });
     } catch (error) {
       const safeMessage = error instanceof Error ? error.message : 'The scan failed.';
       if (scanId && scanContext) await failScan(scanId, scanContext, safeMessage).catch(() => {});
-      return sendJson(response, 400, { error: safeMessage.slice(0, 300) }, origin, identity ? { 'set-cookie': identity.cookie } : {});
+      return sendJson(response, 400, { error: safeMessage.slice(0, 300) }, origin, actor ? { 'set-cookie': actor.cookies } : {});
     } finally { activeScans = Math.max(0, activeScans - 1); }
   }
 

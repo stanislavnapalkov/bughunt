@@ -22,14 +22,24 @@ function verify(value) {
   return left.length === right.length && timingSafeEqual(left, right) ? userId : null;
 }
 
-export function resolveIdentity(request) {
-  const existing = verify(readCookie(request.headers.cookie));
-  const userId = existing || randomUUID();
+function createIdentity(request, userId = randomUUID()) {
   const forwardedProto = String(request.headers['x-forwarded-proto'] || '').split(',')[0].trim();
   const secure = forwardedProto === 'https' || request.socket.encrypted;
   return {
     userId,
-    isNew: !existing,
     cookie: `bughunt_session=${encodeURIComponent(`${userId}.${signature(userId)}`)}; Path=/; Max-Age=31536000; HttpOnly; SameSite=Lax${secure ? '; Secure' : ''}`
   };
+}
+
+export function resolveIdentity(request) {
+  const existing = verify(readCookie(request.headers.cookie));
+  const identity = createIdentity(request, existing || randomUUID());
+  return {
+    ...identity,
+    isNew: !existing,
+  };
+}
+
+export function rotateIdentity(request) {
+  return { ...createIdentity(request), isNew: true };
 }

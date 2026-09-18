@@ -12,8 +12,18 @@
   const toast = $('#toast');
   const historyList = $('#historyList');
   const historyState = $('#historyState');
+  const authDialog = $('#authDialog');
+  const authForm = $('#authForm');
+  const authMessage = $('#authMessage');
+  const authOpen = $('#authOpen');
+  const accountControls = $('#accountControls');
   let progressTimer = null;
   let latestReport = null;
+  let authMode = 'login';
+  let authConfigured = false;
+  let accountDeletionConfigured = false;
+  let currentUser = null;
+  let activeShareToken = '';
 
   function safeUrl(value) {
     try {
@@ -29,6 +39,230 @@
     toast.classList.add('show');
     setTimeout(() => toast.classList.remove('show'), 2200);
   }
+
+  function renderAccount(user) {
+    const authenticated = Boolean(user);
+    currentUser = user || null;
+    authOpen.hidden = authenticated;
+    accountControls.hidden = !authenticated;
+    $('#accountEmail').textContent = user?.email || '';
+    $('#settingsEmail').textContent = user?.email || '';
+  }
+
+  function clearPrivateView() {
+    latestReport = null;
+    activeShareToken = '';
+    report.hidden = true;
+    progress.hidden = true;
+    empty.hidden = false;
+    history.replaceState({}, '', `${location.pathname}#top`);
+  }
+
+  function setAuthMode(mode) {
+    authMode = mode;
+    const signup = mode === 'signup';
+    const recovery = mode === 'recover';
+    $('#authTitle').textContent = recovery ? 'Recover password' : signup ? 'Create account' : 'Sign in';
+    $('#authCopy').textContent = recovery ? 'We will email a time-limited recovery link if the account exists.' : signup ? 'Keep scan history connected to you on every device.' : 'Open your saved scans from any device.';
+    $('#displayNameField').hidden = !signup;
+    $('#passwordField').hidden = recovery;
+    $('#authPassword').required = !recovery;
+    $('#authPassword').autocomplete = signup ? 'new-password' : 'current-password';
+    $('#authSubmit').textContent = recovery ? 'Send recovery email' : signup ? 'Create account' : 'Sign in';
+    $('#authSwitch').textContent = recovery || signup ? 'Return to sign in' : 'New to BugHunt? Create an account';
+    $('#forgotPassword').hidden = recovery || signup;
+    authMessage.textContent = '';
+    authMessage.className = 'auth-message';
+  }
+
+  async function loadSession() {
+    try {
+      const response = await fetch('/api/auth/session', { headers: { accept: 'application/json' } });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(payload.error || 'Account session is unavailable.');
+      authConfigured = Boolean(payload.configured);
+      accountDeletionConfigured = Boolean(payload.accountDeletionConfigured);
+      renderAccount(payload.authenticated ? payload.user : null);
+      if (!authConfigured) authOpen.title = 'Supabase Auth configuration is required';
+    } catch {
+      authConfigured = false;
+      renderAccount(null);
+    }
+  }
+
+  authOpen.addEventListener('click', () => {
+    if (!authConfigured) return showToast('Account sign-in is being configured');
+    setAuthMode('login');
+    authDialog.showModal();
+    setTimeout(() => $('#authEmail').focus(), 50);
+  });
+  $('#authClose').addEventListener('click', () => authDialog.close());
+  $('#authSwitch').addEventListener('click', () => setAuthMode(authMode === 'login' ? 'signup' : 'login'));
+  $('#forgotPassword').addEventListener('click', () => setAuthMode('recover'));
+  authDialog.addEventListener('click', (event) => {
+    if (event.target === authDialog) authDialog.close();
+  });
+  authForm.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const submit = $('#authSubmit');
+    submit.disabled = true;
+    authMessage.textContent = authMode === 'recover' ? 'Requesting a secure recovery link…' : authMode === 'signup' ? 'Creating your account…' : 'Signing in…';
+    authMessage.className = 'auth-message';
+    try {
+      const response = await fetch(`/api/auth/${authMode}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', accept: 'application/json' },
+        body: JSON.stringify({
+          email: $('#authEmail').value,
+          password: $('#authPassword').value,
+          displayName: $('#authDisplayName').value
+        })
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(payload.error || 'Authentication failed.');
+      if (authMode === 'recover') {
+        setAuthMode('login');
+        authMessage.textContent = payload.message || 'If the account exists, a recovery email has been sent.';
+        authMessage.className = 'auth-message success';
+        return;
+      }
+      if (payload.requiresConfirmation) {
+        authMessage.textContent = 'Check your email, confirm the account, then sign in.';
+        authMessage.className = 'auth-message success';
+        setAuthMode('login');
+        authMessage.textContent = 'Check your email, confirm the account, then sign in.';
+        authMessage.className = 'auth-message success';
+        return;
+      }
+      renderAccount(payload.user);
+      authDialog.close();
+      authForm.reset();
+      await loadHistory();
+      showToast('Signed in — your scan history is connected');
+    } catch (error) {
+      authMessage.textContent = error.message;
+      authMessage.className = 'auth-message error';
+    } finally {
+      submit.disabled = false;
+    }
+  });
+  $('#logoutButton').addEventListener('click', async () => {
+    try {
+      const response = await fetch('/api/auth/logout', { method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json' }, body: '{}' });
+      if (!response.ok) throw new Error('Sign out failed.');
+      renderAccount(null);
+      clearPrivateView();
+      await loadHistory();
+      showToast('Signed out');
+    } catch (error) { showToast(error.message); }
+  });
+
+  async function handleAuthCallback() {
+    const fragment = new URLSearchParams(location.hash.replace(/^#/, ''));
+    const accessToken = fragment.get('access_token');
+    const refreshToken = fragment.get('refresh_token');
+    const callbackType = fragment.get('type') || new URLSearchParams(location.search).get('auth') || '';
+    if (!accessToken || !refreshToken) return { type: callbackType, imported: false };
+    try {
+      const response = await fetch('/api/auth/import-session', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', accept: 'application/json' },
+        body: JSON.stringify({ accessToken, refreshToken })
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(payload.error || 'The email link is invalid or expired.');
+      return { type: callbackType, imported: true, user: payload.user };
+    } catch (error) {
+      showToast(error.message);
+      return { type: callbackType, imported: false };
+    } finally {
+      const clean = new URL(location.href);
+      clean.hash = '';
+      clean.searchParams.delete('auth');
+      history.replaceState({}, '', `${clean.pathname}${clean.search}`);
+    }
+  }
+
+  $('#resetClose').addEventListener('click', () => $('#resetDialog').close());
+  $('#resetForm').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const password = $('#resetPassword').value;
+    const confirmPassword = $('#resetPasswordConfirm').value;
+    const status = $('#resetMessage');
+    if (password !== confirmPassword) {
+      status.textContent = 'Passwords do not match.';
+      status.className = 'auth-message error';
+      return;
+    }
+    status.textContent = 'Updating password and closing all sessions…';
+    status.className = 'auth-message';
+    try {
+      const response = await fetch('/api/auth/password', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', accept: 'application/json' },
+        body: JSON.stringify({ password })
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(payload.error || 'Password could not be updated.');
+      $('#resetDialog').close();
+      $('#resetForm').reset();
+      renderAccount(null);
+      clearPrivateView();
+      showToast('Password updated. Sign in again.');
+      setAuthMode('login');
+      authDialog.showModal();
+    } catch (error) {
+      status.textContent = error.message;
+      status.className = 'auth-message error';
+    }
+  });
+
+  $('#accountSettingsOpen').addEventListener('click', () => {
+    if (!currentUser) return;
+    $('#deleteAccountButton').disabled = !accountDeletionConfigured;
+    $('#deleteMessage').textContent = accountDeletionConfigured ? '' : 'Account deletion requires the server-only Supabase service-role key.';
+    $('#accountDialog').showModal();
+  });
+  $('#accountClose').addEventListener('click', () => $('#accountDialog').close());
+  $('#logoutAllButton').addEventListener('click', async () => {
+    try {
+      const response = await fetch('/api/auth/logout-all', { method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json' }, body: '{}' });
+      if (!response.ok) throw new Error('Could not sign out all devices.');
+      $('#accountDialog').close();
+      renderAccount(null);
+      clearPrivateView();
+      await loadHistory();
+      showToast('Signed out on all devices');
+    } catch (error) { showToast(error.message); }
+  });
+  $('#deleteAccountButton').addEventListener('click', async () => {
+    const password = $('#deletePassword').value;
+    const status = $('#deleteMessage');
+    if (!password) {
+      status.textContent = 'Enter your current password.';
+      status.className = 'auth-message error';
+      return;
+    }
+    if (!confirm('Permanently delete your BugHunt account and all saved data? This cannot be undone.')) return;
+    try {
+      const response = await fetch('/api/account', {
+        method: 'DELETE',
+        headers: { 'content-type': 'application/json', accept: 'application/json' },
+        body: JSON.stringify({ password })
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(payload.error || 'Account deletion failed.');
+      $('#accountDialog').close();
+      renderAccount(null);
+      clearPrivateView();
+      historyList.replaceChildren();
+      historyState.textContent = 'Account deleted. No saved scans are available.';
+      showToast('Account and saved data deleted');
+    } catch (error) {
+      status.textContent = error.message;
+      status.className = 'auth-message error';
+    }
+  });
 
   function addMetric(parent, label, value, tone) {
     const node = document.createElement('div');
@@ -82,7 +316,10 @@
 
   function renderReport(data) {
     latestReport = data;
-    if (data.scanId && data.persisted !== false) history.replaceState({}, '', `${location.pathname}?report=${encodeURIComponent(data.scanId)}#scanner`);
+    if (data.scanId && data.persisted !== false) {
+      const share = activeShareToken ? `&share=${encodeURIComponent(activeShareToken)}` : '';
+      history.replaceState({}, '', `${location.pathname}?report=${encodeURIComponent(data.scanId)}${share}#scanner`);
+    }
     $('#reportDomain').textContent = new URL(data.target).hostname.replace(/^www\./, '');
     const regression = data.regression && !data.regression.baseline
       ? ` · score ${data.regression.scoreDelta >= 0 ? '+' : ''}${data.regression.scoreDelta} · ${data.regression.newIssues} new / ${data.regression.resolvedIssues} resolved`
@@ -129,6 +366,7 @@
   }
 
   async function runScan(url) {
+    activeShareToken = '';
     beginProgress(url);
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 75000);
@@ -190,9 +428,21 @@
   });
   $('#shareReport').addEventListener('click', async () => {
     if (!latestReport?.scanId || latestReport.persisted === false) return showToast('Report storage is unavailable');
-    const url = `${location.origin}${location.pathname}?report=${encodeURIComponent(latestReport.scanId)}#scanner`;
-    try { await navigator.clipboard.writeText(url); showToast('Shareable report link copied'); }
-    catch { showToast('Copy is unavailable in this browser'); }
+    try {
+      let url = activeShareToken ? location.href : '';
+      if (!url) {
+        const response = await fetch(`/api/reports/${encodeURIComponent(latestReport.scanId)}/share`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', accept: 'application/json' },
+          body: '{}'
+        });
+        const payload = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(payload.error || 'Only the report owner can create a share link.');
+        url = payload.url;
+      }
+      await navigator.clipboard.writeText(url);
+      showToast('Secure share link copied');
+    } catch (error) { showToast(error.message || 'Copy is unavailable in this browser'); }
   });
 
   $('#tryBattle').addEventListener('click', () => {
@@ -249,13 +499,15 @@
     }
   }
 
-  async function loadSavedReport(sharedId) {
+  async function loadSavedReport(sharedId, shareToken = '') {
+    activeShareToken = shareToken;
     empty.hidden = true;
     progress.hidden = false;
     $('#scanHost').textContent = 'saved report';
     $('#scanPercent').textContent = '…';
     try {
-      const response = await fetch(`/api/reports/${encodeURIComponent(sharedId)}`, { headers: { accept: 'application/json' } });
+      const share = shareToken ? `?share=${encodeURIComponent(shareToken)}` : '';
+      const response = await fetch(`/api/reports/${encodeURIComponent(sharedId)}${share}`, { headers: { accept: 'application/json' } });
       const payload = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(payload.error || 'Saved report could not be loaded.');
       renderReport(payload);
@@ -272,10 +524,18 @@
     const button = event.target.closest('[data-report-id]');
     if (!button) return;
     history.replaceState({}, '', `${location.pathname}?report=${encodeURIComponent(button.dataset.reportId)}#scanner`);
-    loadSavedReport(button.dataset.reportId);
+    loadSavedReport(button.dataset.reportId, '');
   });
 
   const sharedId = new URLSearchParams(location.search).get('report');
-  loadHistory();
-  if (sharedId && /^[0-9a-f-]{36}$/i.test(sharedId)) loadSavedReport(sharedId);
+  const initialShareToken = new URLSearchParams(location.search).get('share') || '';
+  (async () => {
+    const callback = await handleAuthCallback();
+    await loadSession();
+    await loadHistory();
+    if (callback.imported && callback.type === 'recovery') $('#resetDialog').showModal();
+    else if (callback.imported) showToast('Email confirmed and account signed in');
+    else if (callback.type === 'confirmed') showToast('Email confirmed. You can now sign in.');
+    if (sharedId && /^[0-9a-f-]{36}$/i.test(sharedId)) loadSavedReport(sharedId, initialShareToken);
+  })();
 })();

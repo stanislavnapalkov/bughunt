@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import pg from 'pg';
 
 const { Pool } = pg;
@@ -92,6 +92,9 @@ const schema = [
     metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   )`,
+  'ALTER TABLE scans ADD COLUMN IF NOT EXISTS share_token_hash TEXT',
+  'ALTER TABLE scans ADD COLUMN IF NOT EXISTS sharing_enabled BOOLEAN NOT NULL DEFAULT FALSE',
+  'ALTER TABLE scans ADD COLUMN IF NOT EXISTS shared_at TIMESTAMPTZ',
   'ALTER TABLE users ENABLE ROW LEVEL SECURITY',
   'ALTER TABLE projects ENABLE ROW LEVEL SECURITY',
   'ALTER TABLE scans ENABLE ROW LEVEL SECURITY',
@@ -138,6 +141,73 @@ export async function initDatabase() {
 
 export function databaseStatus() {
   return state;
+}
+
+export async function linkAuthenticatedUser({ authSubject, email, displayName, anonymousUserId }) {
+  if (!pool) throw new Error('PostgreSQL is unavailable.');
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const authenticatedResult = await client.query('SELECT id FROM users WHERE auth_subject = $1 FOR UPDATE', [authSubject]);
+    const anonymousResult = anonymousUserId
+      ? await client.query("SELECT id FROM users WHERE id = $1 AND auth_provider = 'anonymous' FOR UPDATE", [anonymousUserId])
+      : { rows: [] };
+    let userId = authenticatedResult.rows[0]?.id || null;
+    const anonymousExists = Boolean(anonymousResult.rows[0]);
+
+    if (!userId && anonymousExists) {
+      userId = anonymousUserId;
+      await client.query(
+        `UPDATE users SET email = $2, display_name = $3, auth_provider = 'supabase', auth_subject = $4, updated_at = NOW()
+         WHERE id = $1`,
+        [userId, email, displayName, authSubject]
+      );
+    } else if (!userId) {
+      userId = randomUUID();
+      await client.query(
+        `INSERT INTO users (id, email, display_name, auth_provider, auth_subject)
+         VALUES ($1, $2, $3, 'supabase', $4)`,
+        [userId, email, displayName, authSubject]
+      );
+    } else {
+      await client.query(
+        `UPDATE users SET email = $2, display_name = COALESCE($3, display_name), updated_at = NOW() WHERE id = $1`,
+        [userId, email, displayName]
+      );
+    }
+
+    if (anonymousExists && anonymousUserId !== userId) {
+      const projects = await client.query('SELECT id, hostname FROM projects WHERE user_id = $1', [anonymousUserId]);
+      for (const project of projects.rows) {
+        const match = await client.query('SELECT id FROM projects WHERE user_id = $1 AND hostname = $2', [userId, project.hostname]);
+        if (match.rows[0]) {
+          const targetProjectId = match.rows[0].id;
+          await client.query('UPDATE scans SET user_id = $1, project_id = $2 WHERE project_id = $3', [userId, targetProjectId, project.id]);
+          await client.query('UPDATE usage_events SET user_id = $1, project_id = $2 WHERE project_id = $3', [userId, targetProjectId, project.id]);
+          await client.query('DELETE FROM projects WHERE id = $1', [project.id]);
+        } else {
+          await client.query('UPDATE projects SET user_id = $1, updated_at = NOW() WHERE id = $2', [userId, project.id]);
+          await client.query('UPDATE scans SET user_id = $1 WHERE project_id = $2', [userId, project.id]);
+        }
+      }
+      await client.query('UPDATE usage_events SET user_id = $1 WHERE user_id = $2', [userId, anonymousUserId]);
+      await client.query('DELETE FROM subscriptions WHERE user_id = $1', [anonymousUserId]);
+      await client.query('DELETE FROM users WHERE id = $1', [anonymousUserId]);
+    }
+
+    await client.query(
+      `INSERT INTO subscriptions (id, user_id, plan, status)
+       VALUES ($1, $2, 'free', 'active') ON CONFLICT (user_id) DO NOTHING`,
+      [randomUUID(), userId]
+    );
+    await client.query('COMMIT');
+    return userId;
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw error;
+  } finally {
+    client.release();
+  }
 }
 
 function fingerprintIssue(item) {
@@ -278,14 +348,67 @@ export async function failScan(scanId, context, message) {
   return true;
 }
 
-export async function getReport(scanId) {
+function secureHashMatch(left, right) {
+  if (!left || !right) return false;
+  const a = Buffer.from(left);
+  const b = Buffer.from(right);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+function shareTokenHash(token) {
+  return createHash('sha256').update(String(token)).digest('hex');
+}
+
+export async function getReport(scanId, userId, shareToken = '') {
   if (!pool) return null;
   const result = await pool.query(
-    `SELECT report FROM scans WHERE id = $1 AND status = 'completed'
+    `SELECT report, user_id, share_token_hash, sharing_enabled FROM scans WHERE id = $1 AND status = 'completed'
      AND created_at >= NOW() - make_interval(days => $2::int)`,
     [scanId, retentionDays]
   );
-  return result.rows[0]?.report || null;
+  const row = result.rows[0];
+  if (!row) return null;
+  const isOwner = Boolean(userId) && row.user_id === userId;
+  const validShare = row.sharing_enabled && shareToken.length >= 32 && secureHashMatch(row.share_token_hash, shareTokenHash(shareToken));
+  return isOwner || validShare ? row.report : null;
+}
+
+export async function createReportShare(scanId, userId) {
+  if (!pool) return null;
+  const token = randomBytes(32).toString('base64url');
+  const result = await pool.query(
+    `UPDATE scans SET share_token_hash = $3, sharing_enabled = TRUE, shared_at = NOW()
+     WHERE id = $1 AND user_id = $2 AND status = 'completed' RETURNING id`,
+    [scanId, userId, shareTokenHash(token)]
+  );
+  return result.rows[0] ? token : null;
+}
+
+export async function revokeReportShare(scanId, userId) {
+  if (!pool) return false;
+  const result = await pool.query(
+    `UPDATE scans SET share_token_hash = NULL, sharing_enabled = FALSE, shared_at = NULL
+     WHERE id = $1 AND user_id = $2 RETURNING id`,
+    [scanId, userId]
+  );
+  return Boolean(result.rows[0]);
+}
+
+export async function deleteAccountData(userId) {
+  if (!pool) throw new Error('PostgreSQL is unavailable.');
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query('DELETE FROM usage_events WHERE user_id = $1', [userId]);
+    const result = await client.query('DELETE FROM users WHERE id = $1 RETURNING id', [userId]);
+    await client.query('COMMIT');
+    return Boolean(result.rows[0]);
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw error;
+  } finally {
+    client.release();
+  }
 }
 
 export async function getHistory(userId, limit = 20) {
