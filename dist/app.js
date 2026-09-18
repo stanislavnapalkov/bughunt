@@ -18,6 +18,8 @@
   const authOpen = $('#authOpen');
   const accountControls = $('#accountControls');
   let progressTimer = null;
+  let progressPollTimer = null;
+  let progressStartedAt = 0;
   let latestReport = null;
   let authMode = 'login';
   let authConfigured = false;
@@ -331,7 +333,7 @@
     const pageLimit = Number(data.pageLimit || 0);
     $('#crawlNotice').textContent = complete
       ? `Site crawl completed: ${data.pagesScanned} internal page${data.pagesScanned === 1 ? '' : 's'} scanned. Sitemap and internal links are used for discovery.`
-      : `Safety limit reached: ${data.pagesScanned} of at least ${discovered} discovered internal pages were scanned${pageLimit ? ` (limit ${pageLimit})` : ''}. Raise MAX_PAGES to scan more.`;
+      : `Safety limit reached: ${data.pagesScanned} of at least ${discovered} discovered internal pages were scanned${pageLimit ? ` (limit ${pageLimit})` : ''}. Raise BUGHUNT_MAX_PAGES to scan more.`;
 
     const catalog = $('#testCatalog');
     catalog.replaceChildren();
@@ -379,7 +381,7 @@
     if (!tests.length) {
       const emptyCatalog = document.createElement('p');
       emptyCatalog.className = 'coverage-empty';
-      emptyCatalog.textContent = 'This older report does not contain the per-test catalog. Run a new scan with BugHunt v0.7.1.';
+      emptyCatalog.textContent = 'This older report does not contain the per-test catalog. Run a new scan with the current BugHunt QA engine.';
       catalog.append(emptyCatalog);
     }
 
@@ -436,51 +438,107 @@
     report.scrollIntoView({ behavior: 'smooth', block: 'start' });
   }
 
+  function formatDuration(ms) {
+    if (!Number.isFinite(ms) || ms < 0) return '—';
+    const total = Math.max(0, Math.round(ms / 1000));
+    const minutes = Math.floor(total / 60);
+    const seconds = total % 60;
+    return `${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`;
+  }
+
+  function progressStageLabel(phase) {
+    return ({ queued: 'Preparing', discovering: 'Discovering pages on', scanning: 'Scanning', analyzing: 'Analyzing', saving: 'Saving report for', complete: 'Completed', failed: 'Scan failed for' })[phase] || 'Inspecting';
+  }
+
+  function applyProgress(state = {}) {
+    const percent = Math.max(0, Math.min(100, Number(state.percent) || 0));
+    $('#scanPercent').textContent = `${percent}%`;
+    $('#scanBar').style.width = `${percent}%`;
+    $('#scanStage').textContent = progressStageLabel(state.phase);
+    const scanned = Number(state.pagesScanned) || 0;
+    const discovered = Number(state.discoveredPages) || 0;
+    $('#scanPages').textContent = discovered ? `${scanned} / ${discovered}` : `${scanned} / discovering`;
+    $('#scanChecks').textContent = String(Number(state.checksRun) || 0);
+    $('#scanIssues').textContent = String(Number(state.issuesFound) || 0);
+    $('#scanElapsed').textContent = formatDuration(Number(state.elapsedMs) || (Date.now() - progressStartedAt));
+    $('#scanEta').textContent = Number.isFinite(state.estimatedRemainingMs) ? (state.estimatedRemainingMs <= 0 ? '00:00' : `~${formatDuration(state.estimatedRemainingMs)}`) : 'calculating';
+    if (state.currentUrl) {
+      try {
+        const current = new URL(state.currentUrl);
+        $('#scanCurrent').textContent = `Current: ${current.pathname}${current.search}`;
+      } catch { $('#scanCurrent').textContent = `Current: ${state.currentUrl}`; }
+    } else if (state.phase === 'analyzing') $('#scanCurrent').textContent = 'Combining page results and calculating quality signals…';
+    else if (state.phase === 'saving') $('#scanCurrent').textContent = 'Persisting report and regression baseline…';
+    else if (state.phase === 'complete') $('#scanCurrent').textContent = 'Scan complete.';
+
+    const phases = ['discovering', 'scanning', 'analyzing', 'saving'];
+    const currentIndex = state.phase === 'complete' ? phases.length : Math.max(0, phases.indexOf(state.phase));
+    $$('.scan-steps li').forEach((item, index) => {
+      item.classList.toggle('done', index < currentIndex || state.phase === 'complete');
+      item.classList.toggle('active', index === currentIndex && state.phase !== 'complete');
+    });
+  }
+
   function beginProgress(url) {
     clearInterval(progressTimer);
+    clearInterval(progressPollTimer);
     empty.hidden = true;
     report.hidden = true;
     progress.hidden = false;
     $('#scanHost').textContent = url.hostname;
-    let value = 4;
+    progressStartedAt = Date.now();
+    applyProgress({ phase: 'queued', percent: 1, pagesScanned: 0, discoveredPages: 0, checksRun: 0, issuesFound: 0, elapsedMs: 0, estimatedRemainingMs: null });
+    $('#scanCurrent').textContent = 'Preparing isolated Chromium session…';
     progressTimer = setInterval(() => {
-      value = Math.min(92, value + Math.max(1, Math.round((94 - value) / 10)));
-      $('#scanPercent').textContent = `${value}%`;
-      $('#scanBar').style.width = `${value}%`;
-      const active = Math.min(3, Math.floor(value / 24));
-      $$('.scan-steps li').forEach((item, index) => item.classList.toggle('active', index <= active));
-    }, 450);
+      $('#scanElapsed').textContent = formatDuration(Date.now() - progressStartedAt);
+    }, 1000);
+  }
+
+  async function pollScanProgress(scanId) {
+    try {
+      const response = await fetch(`/api/scan-progress/${encodeURIComponent(scanId)}`, { headers: { accept: 'application/json' }, cache: 'no-store' });
+      if (!response.ok) return;
+      const state = await response.json();
+      applyProgress(state);
+      if (state.phase === 'complete' || state.phase === 'failed') clearInterval(progressPollTimer);
+    } catch {}
   }
 
   async function runScan(url) {
     activeShareToken = '';
     beginProgress(url);
+    const scanId = crypto.randomUUID();
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 10 * 60_000);
+    const timeout = setTimeout(() => controller.abort(), 30 * 60_000);
+    progressPollTimer = setInterval(() => pollScanProgress(scanId), 700);
+    setTimeout(() => pollScanProgress(scanId), 150);
     try {
       const response = await fetch('/api/scan', {
         method: 'POST',
         headers: { 'content-type': 'application/json', accept: 'application/json' },
-        body: JSON.stringify({ url: url.href }),
+        body: JSON.stringify({ url: url.href, scanId }),
         signal: controller.signal
       });
       const payload = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(payload.error || 'The scan could not be completed.');
-      clearInterval(progressTimer);
-      $('#scanPercent').textContent = '100%';
-      $('#scanBar').style.width = '100%';
+      clearInterval(progressPollTimer);
+      applyProgress({ phase: 'complete', percent: 100, pagesScanned: payload.pagesScanned, discoveredPages: payload.discoveredPages, checksRun: payload.checksRun, issuesFound: payload.issues?.length || 0, elapsedMs: payload.durationMs, estimatedRemainingMs: 0 });
       renderReport(payload);
       loadHistory();
       message.textContent = 'Live scan complete. Results are automated and should be human-verified.';
       message.classList.remove('error');
     } catch (error) {
-      clearInterval(progressTimer);
+      clearInterval(progressPollTimer);
       progress.hidden = true;
       empty.hidden = false;
-      message.textContent = error.name === 'AbortError' ? 'The scan timed out. Try a simpler public page.' : error.message;
+      message.textContent = error.name === 'AbortError' ? 'The scan exceeded 30 minutes. The crawler stopped waiting for the browser response.' : error.message;
       message.classList.add('error');
       input.focus();
-    } finally { clearTimeout(timeout); }
+    } finally {
+      clearInterval(progressTimer);
+      clearInterval(progressPollTimer);
+      clearTimeout(timeout);
+    }
   }
 
   form.addEventListener('submit', (event) => {

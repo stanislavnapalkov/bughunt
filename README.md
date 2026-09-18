@@ -47,6 +47,7 @@ The same container serves the website and API, so no cross-origin configuration 
 Copy `.env.example` to `.env` and adjust:
 
 - `BUGHUNT_MAX_PAGES` — maximum discoverable same-origin HTML pages per scan. Default: 250; hard safety cap: 1000. The legacy `MAX_PAGES` variable is intentionally ignored so an old Render value such as `MAX_PAGES=3` cannot silently truncate site-wide scans. BugHunt crawls sitemap URLs plus internal links until the crawl queue is exhausted or the configured safety limit is reached.
+- `BUGHUNT_PAGE_CONCURRENCY` — number of pages scanned in parallel. Default: 4; hard cap: 6. Use 2–4 on smaller Render instances.
 - `MAX_CONCURRENT_SCANS` — active Chromium contexts, default 2
 - `RATE_LIMIT_PER_MINUTE` — requests accepted per client IP
 - `NAVIGATION_TIMEOUT_MS` — per-page timeout, capped at 45 seconds
@@ -116,3 +117,16 @@ BugHunt v0.7.1 scans the discoverable public same-origin site rather than stoppi
 ## v0.7.2 — Render page-limit fix
 
 BugHunt now ignores the legacy `MAX_PAGES` environment variable and uses `BUGHUNT_MAX_PAGES` instead. This prevents older Render deployments that still have `MAX_PAGES=3` from truncating scans at three pages. Default is 250 pages.
+
+
+## v0.7.3 — Real progress + controlled parallel crawling
+
+- Replaces the fake client-side progress animation that stalled at 92% with server-reported scan progress.
+- Shows the current phase: discovery, page scanning, analysis, and report persistence.
+- Shows live page count, checks executed, issues found, elapsed time, ETA, and the current path.
+- Adds a per-page hard timeout on top of Playwright navigation timeout so one problematic route does not hold the crawl indefinitely.
+- Scans pages in controlled batches; default concurrency is 4 and can be configured with `BUGHUNT_PAGE_CONCURRENCY` (maximum 6).
+- Keeps the overall scan request open for the final report while the browser polls a lightweight progress endpoint using a client-generated UUID.
+- Extends the browser-side overall timeout to 30 minutes for larger sites.
+
+The live page total can grow during crawling because BugHunt continues discovering internal links while it scans. ETA is therefore an estimate and is recalculated as new pages are found.

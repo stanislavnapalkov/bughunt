@@ -407,13 +407,19 @@ export async function scanWebsite(rawUrl, options = {}) {
   const requestedMaxPages = Number(options.maxPages);
   const maxPages = Math.max(1, Math.min(Number.isFinite(requestedMaxPages) && requestedMaxPages > 0 ? Math.floor(requestedMaxPages) : 250, 1000));
   const timeout = Math.max(5000, Math.min(Number(options.timeout) || 25000, 45000));
+  const requestedConcurrency = Number(options.concurrency);
+  const concurrency = Math.max(1, Math.min(Number.isFinite(requestedConcurrency) && requestedConcurrency > 0 ? Math.floor(requestedConcurrency) : 4, 6));
+  const onProgress = typeof options.onProgress === 'function' ? options.onProgress : () => {};
+  const emitProgress = (payload) => {
+    try { onProgress({ elapsedMs: Date.now() - started, ...payload }); } catch {}
+  };
   const browser = await getBrowser();
   const context = await browser.newContext({
     viewport: { width: 390, height: 844 },
     deviceScaleFactor: 2,
     isMobile: true,
     hasTouch: true,
-    userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1 BugHunt/0.7'
+    userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1 BugHunt/0.7.3'
   });
   const queue = [firstUrl];
   const queued = new Set([crawlKey(firstUrl)]);
@@ -423,47 +429,91 @@ export async function scanWebsite(rawUrl, options = {}) {
   const pageMetrics = [];
   let checksRun = 0;
   let checksPassed = 0;
+  let pagesCompleted = 0;
 
+  emitProgress({ phase: 'discovering', percent: 3, pagesScanned: 0, discoveredPages: 1, checksRun: 0, issuesFound: 0, currentUrl: firstUrl.href });
   const sitemapUrls = await discoverSitemapUrls(context, firstUrl, maxPages);
   for (const candidate of sitemapUrls) {
     const key = crawlKey(candidate);
     if (!queued.has(key)) { queued.add(key); queue.push(candidate); }
   }
+  emitProgress({ phase: 'scanning', percent: 8, pagesScanned: 0, discoveredPages: queued.size, checksRun: 0, issuesFound: 0, currentUrl: firstUrl.href });
+
+  const inspectOne = async (current) => {
+    const page = await context.newPage();
+    let timer;
+    try {
+      const inspection = inspectPage(page, current, timeout);
+      inspection.catch(() => {});
+      const hardTimeout = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`Page scan exceeded ${Math.round((timeout + 7500) / 1000)} seconds`)), timeout + 7500);
+      });
+      const result = await Promise.race([inspection, hardTimeout]);
+      return { current, result };
+    } catch (error) {
+      return { current, error };
+    } finally {
+      clearTimeout(timer);
+      await page.close().catch(() => {});
+    }
+  };
 
   try {
     while (queue.length && visited.size < maxPages) {
-      const current = queue.shift();
-      const key = crawlKey(current);
-      if (visited.has(key)) continue;
-      visited.add(key);
-      const page = await context.newPage();
-      try {
-        const result = await inspectPage(page, current, timeout);
-        allIssues.push(...result.issues);
-        checksRun += result.checksRun;
-        checksPassed += result.checksPassed;
-        allChecks.push(...result.checks);
-        pageMetrics.push({ url: current.href, finalUrl: result.finalUrl, httpStatus: result.httpStatus, checksRun: result.checksRun, checksPassed: result.checksPassed, ...result.metrics });
-        for (const href of result.links) {
-          try {
-            const candidate = new URL(href, current);
-            candidate.hash = '';
-            if (!isCrawlableUrl(candidate, firstUrl.origin)) continue;
-            const candidateKey = crawlKey(candidate);
-            if (!visited.has(candidateKey) && !queued.has(candidateKey)) {
-              queued.add(candidateKey);
-              queue.push(candidate);
-            }
-          } catch {}
+      const batch = [];
+      while (queue.length && batch.length < concurrency && visited.size < maxPages) {
+        const current = queue.shift();
+        const key = crawlKey(current);
+        if (visited.has(key)) continue;
+        visited.add(key);
+        batch.push(current);
+      }
+      if (!batch.length) continue;
+
+      const results = await Promise.all(batch.map(inspectOne));
+      for (const entry of results) {
+        const { current, result, error } = entry;
+        if (result) {
+          allIssues.push(...result.issues);
+          checksRun += result.checksRun;
+          checksPassed += result.checksPassed;
+          allChecks.push(...result.checks);
+          pageMetrics.push({ url: current.href, finalUrl: result.finalUrl, httpStatus: result.httpStatus, checksRun: result.checksRun, checksPassed: result.checksPassed, ...result.metrics });
+          for (const href of result.links) {
+            try {
+              const candidate = new URL(href, current);
+              candidate.hash = '';
+              if (!isCrawlableUrl(candidate, firstUrl.origin)) continue;
+              const candidateKey = crawlKey(candidate);
+              if (!visited.has(candidateKey) && !queued.has(candidateKey) && queued.size < maxPages * 4) {
+                queued.add(candidateKey);
+                queue.push(candidate);
+              }
+            } catch {}
+          }
+        } else {
+          const message = error instanceof Error ? error.message : 'Unknown page scan error';
+          allIssues.push(issue('critical', 'RELIABILITY', 'Page could not be scanned', 'The automated browser could not complete navigation.', message.slice(0, 300), current.href, 'rel-scan-failure'));
+          checksRun += 1;
+          allChecks.push({ checkId: 'rel-scan-failure', severity: 'critical', category: 'RELIABILITY', title: 'Page could not be scanned', detail: 'The automated browser could not complete navigation.', passed: false, page: current.href });
         }
-      } catch (error) {
-        allIssues.push(issue('critical', 'RELIABILITY', 'Page could not be scanned', 'The automated browser could not complete navigation.', error.message.slice(0, 300), current.href, 'rel-scan-failure'));
-        checksRun += 1;
-        allChecks.push({ checkId: 'rel-scan-failure', severity: 'critical', category: 'RELIABILITY', title: 'Page could not be scanned', detail: 'The automated browser could not complete navigation.', passed: false, page: current.href });
-      } finally { await page.close(); }
+        pagesCompleted += 1;
+        const knownTotal = Math.min(maxPages, Math.max(pagesCompleted, queued.size));
+        const progressRatio = knownTotal ? pagesCompleted / knownTotal : 0;
+        const percent = Math.max(8, Math.min(94, Math.round(8 + progressRatio * 86)));
+        const elapsedMs = Date.now() - started;
+        const avgPerPage = pagesCompleted ? elapsedMs / pagesCompleted : 0;
+        const estimatedRemainingMs = avgPerPage ? Math.max(0, Math.round(avgPerPage * Math.max(0, knownTotal - pagesCompleted))) : null;
+        emitProgress({
+          phase: 'scanning', percent, pagesScanned: pagesCompleted, discoveredPages: queued.size,
+          pageLimit: maxPages, checksRun, issuesFound: allIssues.length, currentUrl: current.href,
+          estimatedRemainingMs, concurrency
+        });
+      }
     }
   } finally { await context.close(); }
 
+  emitProgress({ phase: 'analyzing', percent: 96, pagesScanned: pagesCompleted, discoveredPages: queued.size, pageLimit: maxPages, checksRun, issuesFound: allIssues.length, currentUrl: '' });
   const issues = deduplicate(allIssues);
   const rawPenalty = issues.reduce((sum, item) => sum + severityWeight[item.severity], 0);
   const normalizedPenalty = Math.min(100, Math.round(rawPenalty / Math.max(1, visited.size)));
@@ -477,7 +527,7 @@ export async function scanWebsite(rawUrl, options = {}) {
   return {
     scanId: options.scanId || crypto.randomUUID(),
     target: firstUrl.href,
-    browser: 'Chromium · mobile emulation',
+    browser: `Chromium · mobile emulation · ${concurrency} workers`,
     environment: options.environment || { browser: 'Chromium', viewport: { width: 390, height: 844 } },
     startedAt: new Date(started).toISOString(),
     completedAt: new Date().toISOString(),

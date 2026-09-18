@@ -69,10 +69,18 @@
       </div>
 
       <div class="scan-progress" id="scanProgress" hidden>
-        <div class="progress-top"><span>Inspecting <strong id="scanHost">website</strong></span><span id="scanPercent">0%</span></div>
+        <div class="progress-top"><span><span id="scanStage">Discovering pages</span> <strong id="scanHost">website</strong></span><span id="scanPercent">0%</span></div>
         <div class="progress-track"><span id="scanBar"></span></div>
+        <div class="live-scan-grid" aria-live="polite">
+          <div><span>Pages</span><strong id="scanPages">0 / discovering</strong></div>
+          <div><span>Checks</span><strong id="scanChecks">0</strong></div>
+          <div><span>Issues</span><strong id="scanIssues">0</strong></div>
+          <div><span>Elapsed</span><strong id="scanElapsed">00:00</strong></div>
+          <div><span>ETA</span><strong id="scanEta">calculating</strong></div>
+        </div>
+        <p class="scan-current" id="scanCurrent">Preparing isolated Chromium session…</p>
         <ul class="scan-steps" aria-label="Scan progress">
-          <li class="active">Opening page</li><li>Checking structure</li><li>Testing mobile UX</li><li>Writing report</li>
+          <li class="active" data-phase="discovering">Discovering pages</li><li data-phase="scanning">Scanning pages</li><li data-phase="analyzing">Analyzing results</li><li data-phase="saving">Saving report</li>
         </ul>
       </div>
 

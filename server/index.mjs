@@ -17,11 +17,14 @@ const maxPages = Number.isFinite(configuredMaxPages) && configuredMaxPages > 0 ?
 const maxConcurrent = Number(process.env.MAX_CONCURRENT_SCANS || 2);
 const rateLimit = Number(process.env.RATE_LIMIT_PER_MINUTE || 8);
 const timeout = Number(process.env.NAVIGATION_TIMEOUT_MS || 25000);
+const configuredPageConcurrency = Number(process.env.BUGHUNT_PAGE_CONCURRENCY || 4);
+const pageConcurrency = Number.isFinite(configuredPageConcurrency) && configuredPageConcurrency > 0 ? Math.min(Math.floor(configuredPageConcurrency), 6) : 4;
 const allowedOrigins = (process.env.ALLOWED_ORIGINS || '').split(',').map((value) => value.trim()).filter(Boolean);
 const apiToken = process.env.API_TOKEN || '';
 const appBaseUrl = (process.env.APP_BASE_URL || '').trim().replace(/\/$/, '');
 const requests = new Map();
 const authRequests = new Map();
+const scanProgress = new Map();
 let activeScans = 0;
 
 const types = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon' };
@@ -39,6 +42,17 @@ const securityHeaders = {
 function sendJson(response, status, payload, origin = '', extraHeaders = {}) {
   response.writeHead(status, { ...securityHeaders, 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', ...(origin ? { 'access-control-allow-origin': origin, vary: 'origin' } : {}), ...extraHeaders });
   response.end(JSON.stringify(payload));
+}
+
+
+function updateScanProgress(scanId, patch) {
+  const previous = scanProgress.get(scanId) || { scanId, phase: 'queued', percent: 1, pagesScanned: 0, discoveredPages: 0, checksRun: 0, issuesFound: 0, elapsedMs: 0, estimatedRemainingMs: null, currentUrl: '' };
+  scanProgress.set(scanId, { ...previous, ...patch, updatedAt: Date.now() });
+}
+
+function scheduleProgressCleanup(scanId) {
+  const timer = setTimeout(() => scanProgress.delete(scanId), 10 * 60_000);
+  timer.unref?.();
 }
 
 function clientIp(request) {
@@ -234,6 +248,13 @@ const server = createServer(async (request, response) => {
     }
   }
 
+  const progressMatch = requestUrl.pathname.match(/^\/api\/scan-progress\/([0-9a-f-]{36})$/i);
+  if (request.method === 'GET' && progressMatch) {
+    const state = scanProgress.get(progressMatch[1]);
+    if (!state) return sendJson(response, 404, { error: 'Scan progress is not available.' }, origin);
+    return sendJson(response, 200, state, origin);
+  }
+
   const reportMatch = requestUrl.pathname.match(/^\/api\/reports\/([0-9a-f-]{36})$/i);
   if (request.method === 'GET' && reportMatch) {
     if (!originAllowed) return sendJson(response, 403, { error: 'Origin is not allowed.' });
@@ -279,11 +300,15 @@ const server = createServer(async (request, response) => {
       if (typeof body.url !== 'string' || body.url.length > 2048) return sendJson(response, 400, { error: 'A valid URL is required.' }, origin);
       const target = await assertPublicUrl(body.url);
       actor = await resolveActor(request);
-      scanId = crypto.randomUUID();
+      const requestedScanId = typeof body.scanId === 'string' && /^[0-9a-f-]{36}$/i.test(body.scanId) ? body.scanId : '';
+      scanId = requestedScanId || crypto.randomUUID();
+      if (scanProgress.has(scanId)) return sendJson(response, 409, { error: 'That scan is already running.' }, origin);
+      updateScanProgress(scanId, { phase: 'queued', percent: 1, targetHost: target.hostname });
       const environment = {
-        crawlerVersion: '0.7.2',
+        crawlerVersion: '0.7.3',
         browser: 'Chromium via Playwright 1.63.0',
         viewport: { width: 390, height: 844, deviceScaleFactor: 2, mobile: true },
+        pageConcurrency,
         node: process.version,
         platform: process.platform
       };
@@ -293,15 +318,25 @@ const server = createServer(async (request, response) => {
       });
       if (scanContext) await startScan(scanId);
       activeScans += 1;
-      const report = await scanWebsite(target.href, { maxPages, timeout, scanId, environment });
+      const report = await scanWebsite(target.href, {
+        maxPages, timeout, scanId, environment, concurrency: pageConcurrency,
+        onProgress: (state) => updateScanProgress(scanId, state)
+      });
+      updateScanProgress(scanId, { phase: 'saving', percent: 98, pagesScanned: report.pagesScanned, discoveredPages: report.discoveredPages, checksRun: report.checksRun, issuesFound: report.issues.length, estimatedRemainingMs: null, currentUrl: '' });
       report.persisted = await completeScan(report, scanContext).catch((error) => {
         console.error('Could not complete scan in PostgreSQL:', error.message);
         failScan(scanId, scanContext, error.message).catch(() => {});
         return false;
       });
+      updateScanProgress(scanId, { phase: 'complete', percent: 100, pagesScanned: report.pagesScanned, discoveredPages: report.discoveredPages, checksRun: report.checksRun, issuesFound: report.issues.length, elapsedMs: report.durationMs, estimatedRemainingMs: 0, currentUrl: '' });
+      scheduleProgressCleanup(scanId);
       return sendJson(response, 200, report, origin, { 'set-cookie': actor.cookies });
     } catch (error) {
       const safeMessage = error instanceof Error ? error.message : 'The scan failed.';
+      if (scanId) {
+        updateScanProgress(scanId, { phase: 'failed', error: safeMessage.slice(0, 300), estimatedRemainingMs: null });
+        scheduleProgressCleanup(scanId);
+      }
       if (scanId && scanContext) await failScan(scanId, scanContext, safeMessage).catch(() => {});
       return sendJson(response, 400, { error: safeMessage.slice(0, 300) }, origin, actor ? { 'set-cookie': actor.cookies } : {});
     } finally { activeScans = Math.max(0, activeScans - 1); }
