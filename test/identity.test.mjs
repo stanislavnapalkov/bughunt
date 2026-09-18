@@ -25,7 +25,7 @@ test('rejects a modified anonymous session signature', () => {
   assert.notEqual(second.userId, first.userId);
 });
 
-test('rotates the anonymous identity after account authentication', () => {
+test('rotates guest identity after authentication instead of reusing guest ownership', () => {
   const first = resolveIdentity(request());
   const rotated = rotateIdentity(request(first.cookie.split(';')[0]));
   assert.notEqual(rotated.userId, first.userId);

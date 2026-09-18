@@ -74,12 +74,11 @@ function publicUser(user) {
   } : null;
 }
 
-async function linkUser(user, anonymousUserId) {
+async function linkUser(user) {
   const userId = await linkAuthenticatedUser({
     authSubject: user.id,
     email: user.email || null,
-    displayName: user.user_metadata?.display_name || null,
-    anonymousUserId
+    displayName: user.user_metadata?.display_name || null
   });
   return { userId, user: publicUser(user) };
 }
@@ -99,7 +98,7 @@ export async function signUp(request, { email, password, displayName }) {
   if (!data.session) {
     return { authenticated: false, requiresConfirmation: true, user: publicUser(data.user), cookies: [anonymous.cookie] };
   }
-  const account = await linkUser(data.user, anonymous.userId);
+  const account = await linkUser(data.user);
   return {
     authenticated: true,
     requiresConfirmation: false,
@@ -110,10 +109,9 @@ export async function signUp(request, { email, password, displayName }) {
 
 export async function signIn(request, { email, password }) {
   if (!configured) throw new Error('Account authentication is not configured.');
-  const anonymous = resolveIdentity(request);
   const { data, error } = await authClient().auth.signInWithPassword({ email, password });
   if (error) throw error;
-  const account = await linkUser(data.user, anonymous.userId);
+  const account = await linkUser(data.user);
   return { authenticated: true, ...account, cookies: [...authCookies(request, data.session), rotateIdentity(request).cookie] };
 }
 
@@ -133,8 +131,7 @@ export async function importSession(request, { accessToken, refreshToken }) {
   const client = authClient();
   const { data, error } = await client.auth.setSession({ access_token: accessToken, refresh_token: refreshToken });
   if (error || !data.user || !data.session) throw error || new Error('Invalid authentication callback.');
-  const anonymous = resolveIdentity(request);
-  const account = await linkUser(data.user, anonymous.userId);
+  const account = await linkUser(data.user);
   return { authenticated: true, ...account, cookies: [...authCookies(request, data.session), rotateIdentity(request).cookie] };
 }
 
@@ -205,7 +202,7 @@ export async function resolveActor(request) {
       cookies: [anonymous.cookie, ...clearAuthCookies(request)]
     };
   }
-  const account = await linkUser(user, anonymous.userId);
+  const account = await linkUser(user);
   return {
     authenticated: true,
     ...account,

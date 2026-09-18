@@ -27,7 +27,7 @@ Open `http://localhost:3000`. Health check: `GET /health`. Scan endpoint: `POST 
 
 When `DATABASE_URL` is configured, scan jobs and results are normalized into PostgreSQL. `GET /api/history` only returns records owned by the server-resolved identity. `GET /api/reports/<scan-id>` also requires ownership unless the request carries an explicit high-entropy share token issued by the owner. A scan UUID by itself is not authorization. Repeated scans of a project automatically include score deltas plus new, resolved, and unchanged issue counts.
 
-When `SUPABASE_URL` and `SUPABASE_ANON_KEY` are configured, visitors can register by email, confirm the address, sign in, recover a password, and sign out globally. Auth access and refresh tokens are kept in `HttpOnly`, `SameSite=Lax`, secure cookies. The first successful sign-in automatically transfers scans created in the same browser into the account. Account deletion requires the current password and a server-only `SUPABASE_SERVICE_ROLE_KEY`; it removes the Supabase identity and application-owned data.
+When `SUPABASE_URL` and `SUPABASE_ANON_KEY` are configured, visitors can register by email, confirm the address, sign in, recover a password, and sign out globally. Auth access and refresh tokens are kept in `HttpOnly`, `SameSite=Lax`, secure cookies. Guest scans remain isolated from accounts and are never transferred automatically. Signing in rotates the guest identity; account history contains only scans performed while signed in. Expired guest reports and their orphaned anonymous records are removed according to `REPORT_RETENTION_DAYS`. Account deletion requires the current password and a server-only `SUPABASE_SERVICE_ROLE_KEY`; it removes the Supabase identity and application-owned data.
 
 The schema is created automatically at startup and includes `users`, `projects`, `scans`, `scanned_pages`, `issues`, `subscriptions`, and `usage_events`. Scans move through `queued`, `running`, `completed`, and `failed` states. Row Level Security is enabled on every application table so a Supabase public API key cannot read server-owned data.
 
@@ -71,7 +71,7 @@ In Supabase Authentication, enable the Email provider and **Confirm email**. Set
 - 16 KB request-body limit, URL-length limit, scan concurrency cap, and per-IP authentication throttling
 - Isolated browser context per scan and a non-root Docker user
 - Escaped rendering with `textContent`, restrictive CSP, clickjacking protection, and no third-party scripts
-- Server-mediated Supabase Auth, HttpOnly/Secure/SameSite cookies, origin and Fetch Metadata checks, generic recovery responses, and anonymous-history migration
+- Server-mediated Supabase Auth, HttpOnly/Secure/SameSite cookies, origin and Fetch Metadata checks, generic recovery responses, and strict guest/account history isolation
 - 15–128 character passphrases without composition rules; existing sessions are globally revoked after password recovery
 - Object-level authorization on history and reports; owner-issued share tokens are stored only as SHA-256 hashes and can be revoked
 - Re-authentication before permanent account deletion, plus cascading deletion of projects, scans, pages, issues, subscriptions, settings, and usage records
@@ -88,7 +88,7 @@ For an internet-scale commercial service, run browser workers in disposable sand
 - `server/security.mjs` — URL, DNS, origin, and SSRF protections
 - `server/database.mjs` — PostgreSQL schema, lifecycle persistence, history, and regression comparison
 - `server/identity.mjs` — signed anonymous session identity
-- `server/auth.mjs` — Supabase account sessions and anonymous-to-account migration
+- `server/auth.mjs` — Supabase account sessions and guest/account separation
 - `dist/` — responsive front end
 - `test/` — security-focused unit tests
 - `Dockerfile` — production container

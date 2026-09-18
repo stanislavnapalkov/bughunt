@@ -125,6 +125,12 @@ export async function initDatabase() {
     await client.query('BEGIN');
     for (const statement of schema) await client.query(statement);
     await client.query("DELETE FROM scans WHERE created_at < NOW() - make_interval(days => $1::int)", [retentionDays]);
+    await client.query("DELETE FROM usage_events WHERE created_at < NOW() - make_interval(days => $1::int)", [retentionDays]);
+    await client.query(
+      `DELETE FROM users AS account
+       WHERE account.auth_provider = 'anonymous'
+         AND NOT EXISTS (SELECT 1 FROM scans WHERE scans.user_id = account.id)`
+    );
     await client.query('COMMIT');
     state = 'connected';
     return true;
@@ -143,26 +149,15 @@ export function databaseStatus() {
   return state;
 }
 
-export async function linkAuthenticatedUser({ authSubject, email, displayName, anonymousUserId }) {
+export async function linkAuthenticatedUser({ authSubject, email, displayName }) {
   if (!pool) throw new Error('PostgreSQL is unavailable.');
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
     const authenticatedResult = await client.query('SELECT id FROM users WHERE auth_subject = $1 FOR UPDATE', [authSubject]);
-    const anonymousResult = anonymousUserId
-      ? await client.query("SELECT id FROM users WHERE id = $1 AND auth_provider = 'anonymous' FOR UPDATE", [anonymousUserId])
-      : { rows: [] };
     let userId = authenticatedResult.rows[0]?.id || null;
-    const anonymousExists = Boolean(anonymousResult.rows[0]);
 
-    if (!userId && anonymousExists) {
-      userId = anonymousUserId;
-      await client.query(
-        `UPDATE users SET email = $2, display_name = $3, auth_provider = 'supabase', auth_subject = $4, updated_at = NOW()
-         WHERE id = $1`,
-        [userId, email, displayName, authSubject]
-      );
-    } else if (!userId) {
+    if (!userId) {
       userId = randomUUID();
       await client.query(
         `INSERT INTO users (id, email, display_name, auth_provider, auth_subject)
@@ -174,25 +169,6 @@ export async function linkAuthenticatedUser({ authSubject, email, displayName, a
         `UPDATE users SET email = $2, display_name = COALESCE($3, display_name), updated_at = NOW() WHERE id = $1`,
         [userId, email, displayName]
       );
-    }
-
-    if (anonymousExists && anonymousUserId !== userId) {
-      const projects = await client.query('SELECT id, hostname FROM projects WHERE user_id = $1', [anonymousUserId]);
-      for (const project of projects.rows) {
-        const match = await client.query('SELECT id FROM projects WHERE user_id = $1 AND hostname = $2', [userId, project.hostname]);
-        if (match.rows[0]) {
-          const targetProjectId = match.rows[0].id;
-          await client.query('UPDATE scans SET user_id = $1, project_id = $2 WHERE project_id = $3', [userId, targetProjectId, project.id]);
-          await client.query('UPDATE usage_events SET user_id = $1, project_id = $2 WHERE project_id = $3', [userId, targetProjectId, project.id]);
-          await client.query('DELETE FROM projects WHERE id = $1', [project.id]);
-        } else {
-          await client.query('UPDATE projects SET user_id = $1, updated_at = NOW() WHERE id = $2', [userId, project.id]);
-          await client.query('UPDATE scans SET user_id = $1 WHERE project_id = $2', [userId, project.id]);
-        }
-      }
-      await client.query('UPDATE usage_events SET user_id = $1 WHERE user_id = $2', [userId, anonymousUserId]);
-      await client.query('DELETE FROM subscriptions WHERE user_id = $1', [anonymousUserId]);
-      await client.query('DELETE FROM users WHERE id = $1', [anonymousUserId]);
     }
 
     await client.query(
