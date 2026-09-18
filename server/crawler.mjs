@@ -1,4 +1,5 @@
 import { chromium } from 'playwright';
+import { runSafeFlows } from './flow-engine.mjs';
 import { assertPublicUrl } from './security.mjs';
 
 const severityWeight = { critical: 18, high: 10, medium: 5, low: 2 };
@@ -472,7 +473,7 @@ export async function scanWebsite(rawUrl, options = {}) {
     deviceScaleFactor: 2,
     isMobile: true,
     hasTouch: true,
-    userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1 BugHunt/0.8.0'
+    userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1 BugHunt/0.8.1'
   };
   try {
     context = await browser.newContext(contextOptions);
@@ -495,6 +496,7 @@ export async function scanWebsite(rawUrl, options = {}) {
   let checksRun = 0;
   let checksPassed = 0;
   let pagesCompleted = 0;
+  let userFlows = [];
   const buildReport = (partial = false) => {
     const issues = deduplicate(allIssues);
     const rawPenalty = issues.reduce((sum, item) => sum + severityWeight[item.severity], 0);
@@ -515,7 +517,7 @@ export async function scanWebsite(rawUrl, options = {}) {
       pagesScanned: pagesCompleted, discoveredPages: queued.size, pageLimit: maxPages,
       crawlComplete: !partial && queue.length === 0, checksRun, checksPassed, score, counts,
       signals: categories.map((category) => ({ key: category.toLowerCase().replaceAll(' ', '_'), label: category.replace(/\b\w/g, (char) => char.toUpperCase()), score: scoreFor(issues, category) })),
-      issues, testCatalog: buildTestCatalog(allChecks), pages: [...pageMetrics],
+      issues, testCatalog: buildTestCatalog(allChecks), pages: [...pageMetrics], userFlows: [...userFlows],
       partial, persisted: partial ? false : undefined
     };
   };
@@ -614,6 +616,22 @@ export async function scanWebsite(rawUrl, options = {}) {
       }
       emitSnapshot();
     }
+
+    await waitIfPaused();
+    throwIfAborted();
+    const flowResult = await runSafeFlows({
+      context, startUrl: firstUrl.href, timeout, signal, waitIfPaused,
+      onProgress: (state) => emitProgress({
+        ...state, pagesScanned: pagesCompleted, discoveredPages: queued.size,
+        checksRun, issuesFound: allIssues.length
+      })
+    });
+    userFlows = flowResult.flows;
+    allIssues.push(...flowResult.issues);
+    allChecks.push(...flowResult.checks);
+    checksRun += flowResult.checksRun;
+    checksPassed += flowResult.checksPassed;
+    emitSnapshot();
   } finally {
     signal?.removeEventListener('abort', closeOnAbort);
     await context.close().catch(() => {});

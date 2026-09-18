@@ -85,7 +85,7 @@
           <button class="button button-stop" id="stopScan" type="button">Stop scan</button>
         </div>
         <ul class="scan-steps" aria-label="Scan progress">
-          <li class="active" data-phase="queued">Queued</li><li data-phase="discovering">Discovering pages</li><li data-phase="scanning">Scanning pages</li><li data-phase="analyzing">Analyzing results</li><li data-phase="saving">Saving report</li>
+          <li class="active" data-phase="queued">Queued</li><li data-phase="discovering">Discovering pages</li><li data-phase="scanning">Scanning pages</li><li data-phase="flows">Testing flows</li><li data-phase="analyzing">Analyzing results</li><li data-phase="saving">Saving report</li>
         </ul>
       </div>
 
@@ -124,6 +124,13 @@
             <summary><span>Scanned pages</span><strong id="pageCoverageCount">0</strong></summary>
             <div class="page-list" id="pageList"></div>
           </details>
+        </article>
+        <article class="flow-card" id="flowCard">
+          <div class="coverage-head">
+            <div><p class="kicker">FLOW QA</p><h3>Real user journeys</h3><p>Read-only scenarios are executed automatically. Persistent actions remain manual until the site owner authorizes them.</p></div>
+            <div class="flow-summary" id="flowSummary"></div>
+          </div>
+          <div class="flow-list" id="flowList"></div>
         </article>
       </div>
     </section>
@@ -271,6 +278,6 @@
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
   <script src="./app.js" defer></script>
-<div id="buildBadge" class="build-badge" aria-label="BugHunt build version">Build v0.8.0</div>
+<div id="buildBadge" class="build-badge" aria-label="BugHunt build version">Build v0.8.1</div>
 </body>
 </html>

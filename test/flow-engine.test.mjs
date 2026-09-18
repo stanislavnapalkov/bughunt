@@ -1,0 +1,23 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { classifyUrlRole, isProtectedAction } from '../server/flow-engine.mjs';
+
+test('classifies common user-flow destinations without executing them', () => {
+  assert.equal(classifyUrlRole('https://example.com/'), 'home');
+  assert.equal(classifyUrlRole('https://example.com/search?q=book'), 'search');
+  assert.equal(classifyUrlRole('https://example.com/products/book-1'), 'product');
+  assert.equal(classifyUrlRole('https://example.com/cart'), 'cart');
+  assert.equal(classifyUrlRole('https://example.com/checkout'), 'checkout');
+  assert.equal(classifyUrlRole('https://example.com/sign-in'), 'login');
+  assert.equal(classifyUrlRole('https://example.com/register'), 'registration');
+  assert.equal(classifyUrlRole('not a url'), 'other');
+});
+
+test('blocks persistent or destructive actions in public flow mode', () => {
+  assert.equal(isProtectedAction('/checkout'), true);
+  assert.equal(isProtectedAction('/account?action=delete'), true);
+  assert.equal(isProtectedAction('Place order'), true);
+  assert.equal(isProtectedAction('/unsubscribe?token=abc'), true);
+  assert.equal(isProtectedAction('/courses/introduction'), false);
+  assert.equal(isProtectedAction('/search?q=book'), false);
+});

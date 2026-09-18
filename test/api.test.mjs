@@ -21,7 +21,7 @@ test('serves health and rejects private scan targets', async () => {
     assert.equal(health.status, 200);
     const healthPayload = await health.json();
     assert.equal(healthPayload.status, 'ok');
-    assert.equal(healthPayload.version, '0.8.0');
+    assert.equal(healthPayload.version, '0.8.1');
     assert.equal(healthPayload.activeScans, 0);
     assert.equal(healthPayload.queuedScans, 0);
     assert.equal(healthPayload.database, 'disabled');

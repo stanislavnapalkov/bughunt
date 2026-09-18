@@ -611,6 +611,74 @@
     }
   }
 
+  function renderFlows(data) {
+    const flows = Array.isArray(data.userFlows) ? data.userFlows : [];
+    const summary = $('#flowSummary');
+    const list = $('#flowList');
+    summary.replaceChildren();
+    list.replaceChildren();
+    const statusOrder = ['passed', 'failed', 'partial', 'manual', 'not_applicable'];
+    for (const status of statusOrder) {
+      const count = flows.filter((flow) => flow.status === status).length;
+      if (!count) continue;
+      const badge = document.createElement('span');
+      badge.textContent = `${count} ${status.replace('_', ' ')}`;
+      summary.append(badge);
+    }
+    if (!flows.length) {
+      const emptyFlows = document.createElement('p');
+      emptyFlows.className = 'coverage-empty';
+      emptyFlows.textContent = 'This report predates Flow QA. Run a new scan to execute safe user journeys.';
+      list.append(emptyFlows);
+      return;
+    }
+    flows.forEach((flow, flowIndex) => {
+      const details = document.createElement('details');
+      details.className = 'flow-item';
+      details.open = flow.status === 'failed' || flowIndex === 0;
+      const heading = document.createElement('summary');
+      const copy = document.createElement('div');
+      const title = document.createElement('h4');
+      title.textContent = flow.name || 'User flow';
+      const description = document.createElement('p');
+      description.textContent = flow.summary || 'Automated user journey.';
+      copy.append(title, description);
+      const status = document.createElement('span');
+      status.className = `flow-status ${flow.status || 'manual'}`;
+      status.textContent = String(flow.status || 'manual').replace('_', ' ');
+      heading.append(copy, status);
+      const steps = document.createElement('div');
+      steps.className = 'flow-steps';
+      (flow.steps || []).forEach((step, index) => {
+        const row = document.createElement('article');
+        row.className = 'flow-step';
+        const number = document.createElement('span');
+        number.className = 'flow-step-index';
+        number.textContent = String(index + 1).padStart(2, '0');
+        const body = document.createElement('div');
+        const stepTitle = document.createElement('h5');
+        stepTitle.textContent = `${step.name || 'Step'} · ${String(step.status || 'manual').replace('_', ' ')}`;
+        const facts = document.createElement('dl');
+        const fields = [
+          ['Action', step.action], ['Expected', step.expected], ['Actual', step.actual],
+          ['Evidence', step.evidence], ['URL', step.url]
+        ];
+        fields.filter(([, value]) => value).forEach(([label, value]) => {
+          const term = document.createElement('dt');
+          term.textContent = label;
+          const definition = document.createElement('dd');
+          definition.textContent = value;
+          facts.append(term, definition);
+        });
+        body.append(stepTitle, facts);
+        row.append(number, body);
+        steps.append(row);
+      });
+      details.append(heading, steps);
+      list.append(details);
+    });
+  }
+
   function renderReport(data) {
     latestReport = data;
     if (data.scanId && data.persisted !== false) {
@@ -644,6 +712,7 @@
     breakdown.replaceChildren();
     data.signals.forEach((signal) => addSignal(breakdown, signal));
     renderCoverage(data);
+    renderFlows(data);
     progress.hidden = !scanIsRunning();
     report.hidden = false;
     if (!scanIsRunning()) report.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -658,7 +727,7 @@
   }
 
   function progressStageLabel(phase) {
-    return ({ queued: 'Queued', starting: 'Starting browser for', discovering: 'Discovering pages on', scanning: 'Scanning', paused: 'Paused', analyzing: 'Analyzing', saving: 'Saving report for', cancelling: 'Stopping scan for', cancelled: 'Scan stopped for', complete: 'Completed', failed: 'Scan failed for' })[phase] || 'Inspecting';
+    return ({ queued: 'Queued', starting: 'Starting browser for', discovering: 'Discovering pages on', scanning: 'Scanning', flows: 'Testing safe user flows on', paused: 'Paused', analyzing: 'Analyzing', saving: 'Saving report for', cancelling: 'Stopping scan for', cancelled: 'Scan stopped for', complete: 'Completed', failed: 'Scan failed for' })[phase] || 'Inspecting';
   }
 
   function applyProgress(state = {}) {
@@ -705,7 +774,7 @@
       $('#scanEta').textContent = 'stopped';
     }
 
-    const phases = ['queued', 'discovering', 'scanning', 'analyzing', 'saving'];
+    const phases = ['queued', 'discovering', 'scanning', 'flows', 'analyzing', 'saving'];
     const normalizedPhase = state.phase === 'starting' ? 'discovering' : state.phase;
     const terminalFailure = state.phase === 'failed' || state.phase === 'cancelled';
     const effectivePhase = state.phase === 'paused' ? (state.pausedFrom || 'scanning') : normalizedPhase;

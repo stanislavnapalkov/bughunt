@@ -195,3 +195,15 @@ Fixed a runtime ReferenceError in the scan queue environment payload (`maxConcur
 - Recovered jobs are revalidated against SSRF protections before Chromium starts.
 - Progress, interim report, pause, resume, cancellation, and deletion endpoints all enforce the scan owner on the server.
 - Build marker, response header, crawler user agent, and `/health` report version `0.8.0`.
+
+## v0.8.1 — Flow QA Engine (safe public mode)
+
+- Adds a real browser-driven Flow QA phase after the page crawl.
+- Executes a read-only public navigation journey, including a same-origin internal destination.
+- Detects and exercises accessible mobile navigation controls at the mobile viewport.
+- Executes only same-origin GET search forms with a synthetic query and verifies that the site exposes a response or empty state.
+- Detects registration, sign-in, cart, checkout, payment, deletion, and unsubscribe controls but does not activate them in public safe mode.
+- Adds a compact expandable Flow QA report with Action, Expected, Actual, Evidence, URL, and per-step status.
+- Confirmed flow failures enter the prioritized issue list and affect the quality score; manual and not-applicable steps do not create false failures.
+- Adds pause/cancellation checkpoints between flow actions and a dedicated `Testing flows` progress phase.
+- Build marker, response header, crawler user agent, and `/health` report version `0.8.1`.
