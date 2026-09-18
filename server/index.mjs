@@ -72,7 +72,8 @@ async function serveStatic(pathname, response) {
 }
 
 const server = createServer(async (request, response) => {
-  const requestUrl = new URL(request.url, `http://${request.headers.host || 'localhost'}`);
+  const forwardedProto = String(request.headers['x-forwarded-proto'] || 'http').split(',')[0].trim();
+  const requestUrl = new URL(request.url, `${forwardedProto}://${request.headers.host || 'localhost'}`);
   const origin = request.headers.origin || '';
   const originAllowed = !origin || origin === requestUrl.origin || isAllowedOrigin(origin, allowedOrigins);
 
