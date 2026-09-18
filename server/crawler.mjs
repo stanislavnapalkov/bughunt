@@ -2,7 +2,7 @@ import { chromium } from 'playwright';
 import { assertPublicUrl } from './security.mjs';
 
 const severityWeight = { critical: 18, high: 10, medium: 5, low: 2 };
-const categories = ['PERFORMANCE', 'ACCESSIBILITY', 'MOBILE UX', 'SECURITY', 'RELIABILITY'];
+const categories = ['PERFORMANCE', 'ACCESSIBILITY', 'MOBILE UX', 'SECURITY', 'RELIABILITY', 'SEO', 'FORMS', 'UX'];
 let browserPromise;
 
 function getBrowser() {
@@ -10,14 +10,16 @@ function getBrowser() {
   return browserPromise;
 }
 
-function issue(severity, category, title, detail, evidence, page) {
-  return { severity, category, title, detail, evidence: evidence || '', page };
+function issue(severity, category, title, detail, evidence, page, checkId) {
+  return { severity, category, title, detail, evidence: evidence || '', page, checkId };
 }
 
 function deduplicate(issues) {
   const seen = new Map();
   for (const item of issues) {
-    const key = `${item.category}:${item.title}`;
+    let path = item.page || '';
+    try { path = new URL(path).pathname; } catch {}
+    const key = `${item.checkId || item.category}:${item.title}:${path}`;
     if (!seen.has(key)) seen.set(key, item);
   }
   return [...seen.values()].sort((a, b) => severityWeight[b.severity] - severityWeight[a.severity]);
@@ -32,70 +34,273 @@ async function inspectPage(page, target, timeout) {
   const pageIssues = [];
   const failedRequests = [];
   const consoleErrors = [];
+  const pageErrors = [];
+  const badResponses = [];
+  let checksRun = 0;
+  let checksPassed = 0;
+
+  const check = (checkId, failed, severity, category, title, detail, evidence = '') => {
+    checksRun += 1;
+    if (failed) pageIssues.push(issue(severity, category, title, detail, evidence, target.href, checkId));
+    else checksPassed += 1;
+  };
+
   page.on('requestfailed', (request) => failedRequests.push(`${request.method()} ${request.url()} — ${request.failure()?.errorText || 'failed'}`));
   page.on('console', (entry) => { if (entry.type() === 'error') consoleErrors.push(entry.text()); });
+  page.on('pageerror', (error) => pageErrors.push(error.message));
+  page.on('response', (res) => {
+    if (res.status() >= 400) badResponses.push(`${res.status()} ${res.request().resourceType()} ${res.url()}`);
+  });
+
+  await page.addInitScript(() => {
+    window.__bughuntVitals = { lcp: 0, cls: 0 };
+    try {
+      new PerformanceObserver((list) => {
+        const entries = list.getEntries();
+        const last = entries[entries.length - 1];
+        if (last) window.__bughuntVitals.lcp = Math.round(last.startTime || last.renderTime || last.loadTime || 0);
+      }).observe({ type: 'largest-contentful-paint', buffered: true });
+    } catch {}
+    try {
+      new PerformanceObserver((list) => {
+        for (const entry of list.getEntries()) if (!entry.hadRecentInput) window.__bughuntVitals.cls += entry.value || 0;
+      }).observe({ type: 'layout-shift', buffered: true });
+    } catch {}
+  });
 
   const response = await page.goto(target.href, { waitUntil: 'domcontentloaded', timeout });
   await page.waitForLoadState('networkidle', { timeout: Math.min(5000, timeout) }).catch(() => {});
+  await page.waitForTimeout(250);
   const finalUrl = new URL(page.url());
-  if (finalUrl.origin !== target.origin) pageIssues.push(issue('medium', 'RELIABILITY', 'Page redirects to another origin', 'Confirm the cross-domain redirect is intentional and preserves user trust.', finalUrl.origin, target.href));
-  if (!response) pageIssues.push(issue('critical', 'RELIABILITY', 'No document response received', 'The browser did not receive a main document response.', '', target.href));
-  else if (response.status() >= 500) pageIssues.push(issue('critical', 'RELIABILITY', `Server returned ${response.status()}`, 'The page cannot reliably serve users.', response.statusText(), target.href));
-  else if (response.status() >= 400) pageIssues.push(issue('high', 'RELIABILITY', `Page returned ${response.status()}`, 'The requested page is not available to users.', response.statusText(), target.href));
+
+  check('rel-cross-origin-redirect', finalUrl.origin !== target.origin, 'medium', 'RELIABILITY', 'Page redirects to another origin', 'Confirm the cross-domain redirect is intentional and preserves user trust.', finalUrl.origin);
+  check('rel-document-response', !response, 'critical', 'RELIABILITY', 'No document response received', 'The browser did not receive a main document response.', '');
+  if (response) {
+    check('rel-http-5xx', response.status() >= 500, 'critical', 'RELIABILITY', `Server returned ${response.status()}`, 'The page cannot reliably serve users.', response.statusText());
+    check('rel-http-4xx', response.status() >= 400 && response.status() < 500, 'high', 'RELIABILITY', `Page returned ${response.status()}`, 'The requested page is not available to users.', response.statusText());
+  }
 
   const headers = response?.headers() || {};
-  if (!headers['content-security-policy']) pageIssues.push(issue('medium', 'SECURITY', 'Content Security Policy is missing', 'Add a restrictive CSP response header to reduce script-injection impact.', 'No content-security-policy header', target.href));
-  if (target.protocol === 'https:' && !headers['strict-transport-security']) pageIssues.push(issue('medium', 'SECURITY', 'HSTS is missing', 'Tell browsers to use HTTPS for future visits.', 'No strict-transport-security header', target.href));
-  if (!headers['x-content-type-options']) pageIssues.push(issue('low', 'SECURITY', 'MIME sniffing protection is missing', 'Add X-Content-Type-Options: nosniff.', 'No x-content-type-options header', target.href));
-  if (!headers['referrer-policy']) pageIssues.push(issue('low', 'SECURITY', 'Referrer Policy is missing', 'Set a privacy-preserving referrer policy.', 'No referrer-policy header', target.href));
+  check('sec-csp', !headers['content-security-policy'], 'medium', 'SECURITY', 'Content Security Policy is missing', 'Add a restrictive CSP response header to reduce script-injection impact.', 'No content-security-policy header');
+  if (target.protocol === 'https:') check('sec-hsts', !headers['strict-transport-security'], 'medium', 'SECURITY', 'HSTS is missing', 'Tell browsers to use HTTPS for future visits.', 'No strict-transport-security header');
+  check('sec-nosniff', !headers['x-content-type-options'], 'low', 'SECURITY', 'MIME sniffing protection is missing', 'Add X-Content-Type-Options: nosniff.', 'No x-content-type-options header');
+  check('sec-referrer-policy', !headers['referrer-policy'], 'low', 'SECURITY', 'Referrer Policy is missing', 'Set a privacy-preserving referrer policy.', 'No referrer-policy header');
+  check('sec-permissions-policy', !headers['permissions-policy'], 'low', 'SECURITY', 'Permissions Policy is missing', 'Restrict access to browser capabilities that the site does not need.', 'No permissions-policy header');
+  const framingProtected = Boolean(headers['x-frame-options']) || /frame-ancestors\s/i.test(headers['content-security-policy'] || '');
+  check('sec-framing', !framingProtected, 'medium', 'SECURITY', 'Clickjacking protection is missing', 'Use CSP frame-ancestors or X-Frame-Options to control framing.', 'No frame-ancestors directive or X-Frame-Options header');
 
   const data = await page.evaluate(() => {
     const visible = (element) => Boolean(element.offsetWidth || element.offsetHeight || element.getClientRects().length);
+    const text = (node) => (node.textContent || '').replace(/\s+/g, ' ').trim();
     const headings = [...document.querySelectorAll('h1,h2,h3,h4,h5,h6')].filter(visible).map((node) => Number(node.tagName[1]));
     let headingSkips = 0;
     for (let index = 1; index < headings.length; index += 1) if (headings[index] - headings[index - 1] > 1) headingSkips += 1;
+
     const controls = [...document.querySelectorAll('button,input:not([type="hidden"]),select,textarea')].filter(visible);
-    const unlabeled = controls.filter((control) => {
+    const named = (control) => {
       const idLabel = control.id && document.querySelector(`label[for="${CSS.escape(control.id)}"]`);
-      return !idLabel && !control.closest('label') && !control.getAttribute('aria-label') && !control.getAttribute('aria-labelledby') && !(control.tagName === 'BUTTON' && control.textContent.trim());
+      return Boolean(idLabel || control.closest('label') || control.getAttribute('aria-label') || control.getAttribute('aria-labelledby') || (control.tagName === 'BUTTON' && text(control)) || (control.tagName === 'INPUT' && ['submit', 'button', 'reset'].includes(control.type) && control.value));
+    };
+    const unlabeled = controls.filter((control) => !named(control)).length;
+    const smallTargets = [...document.querySelectorAll('a[href],button,input:not([type="hidden"]),select,textarea,[role="button"]')].filter(visible).filter((control) => {
+      const rect = control.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0 && (rect.width < 44 || rect.height < 44);
     }).length;
-    const smallTargets = controls.filter((control) => { const rect = control.getBoundingClientRect(); return rect.width < 44 || rect.height < 44; }).length;
+
     const navigation = performance.getEntriesByType('navigation')[0];
     const resources = performance.getEntriesByType('resource');
     const links = [...document.querySelectorAll('a[href]')].map((link) => link.href).filter(Boolean);
+    const images = [...document.images];
+    const forms = [...document.forms];
+    const inputs = [...document.querySelectorAll('input,select,textarea')].filter(visible);
+    const ids = [...document.querySelectorAll('[id]')].map((node) => node.id).filter(Boolean);
+    const duplicateIds = ids.length - new Set(ids).size;
+    const emptyLinks = [...document.querySelectorAll('a[href]')].filter(visible).filter((link) => !text(link) && !link.getAttribute('aria-label') && !link.querySelector('img[alt]')).length;
+    const deadLinks = [...document.querySelectorAll('a[href]')].filter(visible).filter((link) => {
+      const href = (link.getAttribute('href') || '').trim().toLowerCase();
+      return href === '#' || href === '' || href.startsWith('javascript:void') || href === 'javascript:;';
+    }).length;
+    const vagueLinks = [...document.querySelectorAll('a[href]')].filter(visible).filter((link) => /^(click here|read more|more|here|learn more)$/i.test(text(link))).length;
+    const targetBlankUnsafe = [...document.querySelectorAll('a[target="_blank"]')].filter((link) => !/\bnoopener\b/i.test(link.rel || '')).length;
+    const mixedContent = location.protocol === 'https:' ? [...document.querySelectorAll('[src],[href]')].filter((node) => /^http:\/\//i.test(node.src || node.href || '')).length : 0;
+    const iframesMissingTitle = [...document.querySelectorAll('iframe')].filter((frame) => !frame.getAttribute('title')?.trim()).length;
+    const tablesWithoutHeaders = [...document.querySelectorAll('table')].filter((table) => !table.querySelector('th')).length;
+    const autofocusCount = document.querySelectorAll('[autofocus]').length;
+
+    const metaDescription = document.querySelector('meta[name="description"]')?.content?.trim() || '';
+    const canonical = document.querySelector('link[rel="canonical"]')?.href || '';
+    const viewport = document.querySelector('meta[name="viewport"]')?.content || '';
+    const robots = document.querySelector('meta[name="robots"]')?.content || '';
+    const ogTitle = document.querySelector('meta[property="og:title"]')?.content?.trim() || '';
+    const ogDescription = document.querySelector('meta[property="og:description"]')?.content?.trim() || '';
+
+    const submitlessForms = forms.filter((form) => !form.querySelector('button:not([type]),button[type="submit"],input[type="submit"]')).length;
+    const insecureForms = forms.filter((form) => {
+      const action = form.getAttribute('action');
+      if (!action) return false;
+      try { return location.protocol === 'https:' && new URL(action, location.href).protocol === 'http:'; } catch { return false; }
+    }).length;
+    const passwordFormsGet = forms.filter((form) => form.querySelector('input[type="password"]') && (form.method || 'get').toLowerCase() === 'get').length;
+    const emailWrongType = inputs.filter((input) => /email/i.test(`${input.name} ${input.id} ${input.autocomplete}`) && input.tagName === 'INPUT' && input.type === 'text').length;
+    const passwordNoAutocomplete = inputs.filter((input) => input.tagName === 'INPUT' && input.type === 'password' && !input.autocomplete).length;
+    const requiredNoAria = inputs.filter((input) => input.required && input.getAttribute('aria-required') === 'false').length;
+    const tinyFormText = inputs.filter((input) => parseFloat(getComputedStyle(input).fontSize) < 16).length;
+
+    const renderBlockingScripts = [...document.querySelectorAll('head script[src]')].filter((script) => !script.async && !script.defer && script.type !== 'module').length;
+    const scriptCount = document.scripts.length;
+    const domNodes = document.getElementsByTagName('*').length;
+    const largeImages = resources.filter((entry) => entry.initiatorType === 'img' && (entry.transferSize || entry.encodedBodySize || 0) > 500_000).length;
+    const noDimensionImages = images.filter((img) => !img.width || !img.height).filter((img) => !img.getAttribute('width') || !img.getAttribute('height')).length;
+    const lazyCandidateImages = images.filter((img) => {
+      const rect = img.getBoundingClientRect();
+      return rect.top > innerHeight * 1.5 && img.loading !== 'lazy';
+    }).length;
+
+    const fixedObstructions = [...document.querySelectorAll('body *')].filter(visible).filter((node) => {
+      const style = getComputedStyle(node);
+      if (!['fixed', 'sticky'].includes(style.position)) return false;
+      const rect = node.getBoundingClientRect();
+      return rect.width * rect.height > innerWidth * innerHeight * 0.30;
+    }).length;
+
+    const hasMain = Boolean(document.querySelector('main,[role="main"]'));
+    const hasNav = Boolean(document.querySelector('nav,[role="navigation"]'));
+    const skipLink = [...document.querySelectorAll('a[href^="#"]')].some((link) => /skip/i.test(text(link)));
+
     return {
       title: document.title.trim(),
       lang: document.documentElement.lang,
       h1Count: document.querySelectorAll('h1').length,
       headingSkips,
-      missingAlt: [...document.images].filter((image) => !image.hasAttribute('alt')).length,
-      brokenImages: [...document.images].filter((image) => image.complete && image.naturalWidth === 0).length,
+      missingAlt: images.filter((image) => !image.hasAttribute('alt')).length,
+      brokenImages: images.filter((image) => image.complete && image.naturalWidth === 0).length,
+      noDimensionImages,
+      lazyCandidateImages,
       unlabeled,
       smallTargets,
       horizontalOverflow: Math.max(document.body.scrollWidth, document.documentElement.scrollWidth) - window.innerWidth,
       domContentLoaded: navigation ? Math.round(navigation.domContentLoadedEventEnd) : null,
       loadTime: navigation ? Math.round(navigation.loadEventEnd) : null,
+      ttfb: navigation ? Math.round(navigation.responseStart) : null,
       transferBytes: Math.round(resources.reduce((sum, resource) => sum + (resource.transferSize || 0), 0)),
       resourceCount: resources.length,
-      links
+      largeImages,
+      renderBlockingScripts,
+      scriptCount,
+      domNodes,
+      links,
+      duplicateIds,
+      emptyLinks,
+      deadLinks,
+      vagueLinks,
+      targetBlankUnsafe,
+      mixedContent,
+      iframesMissingTitle,
+      tablesWithoutHeaders,
+      autofocusCount,
+      metaDescription,
+      canonical,
+      viewport,
+      robots,
+      ogTitle,
+      ogDescription,
+      submitlessForms,
+      insecureForms,
+      passwordFormsGet,
+      emailWrongType,
+      passwordNoAutocomplete,
+      requiredNoAria,
+      tinyFormText,
+      formCount: forms.length,
+      inputCount: inputs.length,
+      fixedObstructions,
+      hasMain,
+      hasNav,
+      skipLink,
+      vitals: window.__bughuntVitals || { lcp: 0, cls: 0 }
     };
   });
 
-  if (!data.title) pageIssues.push(issue('medium', 'ACCESSIBILITY', 'Page title is missing', 'Give every page a concise, unique title.', 'document.title is empty', target.href));
-  if (!data.lang) pageIssues.push(issue('medium', 'ACCESSIBILITY', 'Page language is not declared', 'Add a valid lang attribute to the html element.', '<html> has no lang attribute', target.href));
-  if (data.h1Count !== 1) pageIssues.push(issue('medium', 'ACCESSIBILITY', 'Heading structure needs attention', 'Use one clear H1 for the page topic.', `${data.h1Count} H1 elements found`, target.href));
-  if (data.headingSkips) pageIssues.push(issue('low', 'ACCESSIBILITY', 'Heading levels are skipped', 'Keep heading levels in a logical hierarchy.', `${data.headingSkips} skipped level${data.headingSkips === 1 ? '' : 's'}`, target.href));
-  if (data.missingAlt) pageIssues.push(issue('medium', 'ACCESSIBILITY', 'Images are missing alt text', 'Add meaningful alt text or an empty alt for decorative images.', `${data.missingAlt} image${data.missingAlt === 1 ? '' : 's'}`, target.href));
-  if (data.unlabeled) pageIssues.push(issue('high', 'ACCESSIBILITY', 'Form controls are not labelled', 'Give every interactive control an accessible name.', `${data.unlabeled} control${data.unlabeled === 1 ? '' : 's'}`, target.href));
-  if (data.smallTargets) pageIssues.push(issue('medium', 'MOBILE UX', 'Tap targets are too small', 'Increase interactive targets to at least 44 × 44 CSS pixels.', `${data.smallTargets} target${data.smallTargets === 1 ? '' : 's'}`, target.href));
-  if (data.horizontalOverflow > 2) pageIssues.push(issue('high', 'MOBILE UX', 'Content overflows the mobile viewport', 'Prevent horizontal scrolling at a 390px viewport.', `${Math.round(data.horizontalOverflow)}px overflow`, target.href));
-  if (data.brokenImages) pageIssues.push(issue('medium', 'RELIABILITY', 'Images failed to render', 'Repair missing or blocked image resources.', `${data.brokenImages} broken image${data.brokenImages === 1 ? '' : 's'}`, target.href));
-  if (failedRequests.length) pageIssues.push(issue('medium', 'RELIABILITY', 'Network requests failed', 'Review failed assets and API calls.', failedRequests.slice(0, 3).join(' | '), target.href));
-  if (consoleErrors.length) pageIssues.push(issue('low', 'RELIABILITY', 'Console errors were detected', 'Resolve client-side errors and rejected resources.', consoleErrors.slice(0, 3).join(' | ').slice(0, 500), target.href));
-  if (data.domContentLoaded && data.domContentLoaded > 3000) pageIssues.push(issue('medium', 'PERFORMANCE', 'DOM content loads slowly', 'Reduce render-blocking work and server response time.', `${data.domContentLoaded}ms to DOMContentLoaded`, target.href));
-  if (data.transferBytes > 3_000_000) pageIssues.push(issue('medium', 'PERFORMANCE', 'Page transfer size is heavy', 'Compress and defer non-critical assets.', `${(data.transferBytes / 1_000_000).toFixed(1)} MB transferred`, target.href));
-  if (data.resourceCount > 120) pageIssues.push(issue('low', 'PERFORMANCE', 'Page makes many network requests', 'Bundle, defer, or remove non-critical resources.', `${data.resourceCount} resources`, target.href));
-  return { issues: pageIssues, links: data.links, metrics: data, finalUrl: finalUrl.href, httpStatus: response?.status() || null };
+  // Accessibility
+  check('a11y-title', !data.title, 'medium', 'ACCESSIBILITY', 'Page title is missing', 'Give every page a concise, unique title.', 'document.title is empty');
+  check('a11y-lang', !data.lang, 'medium', 'ACCESSIBILITY', 'Page language is not declared', 'Add a valid lang attribute to the html element.', '<html> has no lang attribute');
+  check('a11y-h1', data.h1Count !== 1, 'medium', 'ACCESSIBILITY', 'Heading structure needs attention', 'Use one clear H1 for the page topic.', `${data.h1Count} H1 elements found`);
+  check('a11y-heading-order', data.headingSkips > 0, 'low', 'ACCESSIBILITY', 'Heading levels are skipped', 'Keep heading levels in a logical hierarchy.', `${data.headingSkips} skipped level${data.headingSkips === 1 ? '' : 's'}`);
+  check('a11y-image-alt', data.missingAlt > 0, 'medium', 'ACCESSIBILITY', 'Images are missing alt text', 'Add meaningful alt text or an empty alt for decorative images.', `${data.missingAlt} image${data.missingAlt === 1 ? '' : 's'}`);
+  check('a11y-control-name', data.unlabeled > 0, 'high', 'ACCESSIBILITY', 'Form controls are not labelled', 'Give every interactive control an accessible name.', `${data.unlabeled} control${data.unlabeled === 1 ? '' : 's'}`);
+  check('a11y-duplicate-id', data.duplicateIds > 0, 'medium', 'ACCESSIBILITY', 'Duplicate element IDs detected', 'IDs should be unique so labels, ARIA relationships, and anchors resolve predictably.', `${data.duplicateIds} duplicate ID occurrence${data.duplicateIds === 1 ? '' : 's'}`);
+  check('a11y-empty-link', data.emptyLinks > 0, 'medium', 'ACCESSIBILITY', 'Links have no accessible name', 'Add visible text, aria-label, or meaningful image alt text to every link.', `${data.emptyLinks} unnamed link${data.emptyLinks === 1 ? '' : 's'}`);
+  check('a11y-iframe-title', data.iframesMissingTitle > 0, 'medium', 'ACCESSIBILITY', 'Iframes are missing titles', 'Give embedded frames a concise title for assistive technology.', `${data.iframesMissingTitle} iframe${data.iframesMissingTitle === 1 ? '' : 's'}`);
+  check('a11y-table-header', data.tablesWithoutHeaders > 0, 'medium', 'ACCESSIBILITY', 'Data tables have no header cells', 'Use th elements and appropriate scope relationships for data tables.', `${data.tablesWithoutHeaders} table${data.tablesWithoutHeaders === 1 ? '' : 's'}`);
+  check('a11y-main-landmark', !data.hasMain, 'low', 'ACCESSIBILITY', 'Main landmark is missing', 'Wrap the primary page content in a main element or role="main".', 'No main landmark found');
+  if (data.hasNav) check('a11y-skip-link', !data.skipLink, 'low', 'ACCESSIBILITY', 'Skip navigation link was not detected', 'Provide a keyboard-accessible skip link on navigation-heavy pages.', 'Navigation exists but no obvious skip link was found');
+  check('a11y-autofocus', data.autofocusCount > 0, 'low', 'ACCESSIBILITY', 'Autofocus may move focus unexpectedly', 'Avoid automatic focus unless it is essential to the user flow.', `${data.autofocusCount} autofocus element${data.autofocusCount === 1 ? '' : 's'}`);
+
+  // Mobile UX
+  check('mobile-viewport-meta', !/width\s*=\s*device-width/i.test(data.viewport), 'high', 'MOBILE UX', 'Responsive viewport meta tag is missing or incomplete', 'Declare width=device-width so mobile browsers render the intended layout.', data.viewport || 'No viewport meta tag');
+  check('mobile-tap-target', data.smallTargets > 0, 'medium', 'MOBILE UX', 'Tap targets are too small', 'Increase interactive targets to roughly 44 × 44 CSS pixels or provide sufficient spacing.', `${data.smallTargets} target${data.smallTargets === 1 ? '' : 's'}`);
+  check('mobile-overflow', data.horizontalOverflow > 2, 'high', 'MOBILE UX', 'Content overflows the mobile viewport', 'Prevent unintended horizontal scrolling at a 390px viewport.', `${Math.round(data.horizontalOverflow)}px overflow`);
+  if (data.inputCount) check('mobile-input-font', data.tinyFormText > 0, 'medium', 'MOBILE UX', 'Form text may trigger mobile zoom', 'Use at least 16px text for form controls on mobile Safari unless zoom is intentionally managed.', `${data.tinyFormText} control${data.tinyFormText === 1 ? '' : 's'} below 16px`);
+  check('mobile-obstruction', data.fixedObstructions > 0, 'medium', 'MOBILE UX', 'Large fixed or sticky element may obstruct content', 'Keep overlays, banners, and sticky UI from covering a large part of the mobile viewport.', `${data.fixedObstructions} large fixed/sticky element${data.fixedObstructions === 1 ? '' : 's'}`);
+
+  // Reliability
+  check('rel-broken-images', data.brokenImages > 0, 'medium', 'RELIABILITY', 'Images failed to render', 'Repair missing or blocked image resources.', `${data.brokenImages} broken image${data.brokenImages === 1 ? '' : 's'}`);
+  check('rel-failed-requests', failedRequests.length > 0, 'medium', 'RELIABILITY', 'Network requests failed', 'Review failed assets and API calls.', failedRequests.slice(0, 3).join(' | '));
+  check('rel-http-assets', badResponses.length > 0, 'medium', 'RELIABILITY', 'Resources returned HTTP errors', 'Fix resources or API calls returning 4xx/5xx responses.', badResponses.slice(0, 4).join(' | ').slice(0, 700));
+  check('rel-console-errors', consoleErrors.length > 0, 'low', 'RELIABILITY', 'Console errors were detected', 'Resolve client-side console errors and rejected resources.', consoleErrors.slice(0, 3).join(' | ').slice(0, 600));
+  check('rel-page-errors', pageErrors.length > 0, 'high', 'RELIABILITY', 'Uncaught JavaScript errors were detected', 'Fix uncaught runtime exceptions because they can break user flows.', pageErrors.slice(0, 3).join(' | ').slice(0, 600));
+
+  // Performance / CWV
+  if (data.ttfb != null) check('perf-ttfb', data.ttfb > 800, 'medium', 'PERFORMANCE', 'Server response is slow', 'Reduce backend and network latency; a TTFB around 800ms or less is a useful target.', `${data.ttfb}ms TTFB`);
+  if (data.domContentLoaded != null) check('perf-dcl', data.domContentLoaded > 3000, 'medium', 'PERFORMANCE', 'DOM content loads slowly', 'Reduce render-blocking work and server response time.', `${data.domContentLoaded}ms to DOMContentLoaded`);
+  if (data.loadTime != null) check('perf-load', data.loadTime > 5000, 'low', 'PERFORMANCE', 'Window load event is slow', 'Defer non-critical resources and reduce heavy page assets.', `${data.loadTime}ms to load`);
+  check('perf-transfer', data.transferBytes > 3_000_000, 'medium', 'PERFORMANCE', 'Page transfer size is heavy', 'Compress and defer non-critical assets.', `${(data.transferBytes / 1_000_000).toFixed(1)} MB transferred`);
+  check('perf-resource-count', data.resourceCount > 120, 'low', 'PERFORMANCE', 'Page makes many network requests', 'Bundle, defer, or remove non-critical resources.', `${data.resourceCount} resources`);
+  check('perf-dom-size', data.domNodes > 1500, 'low', 'PERFORMANCE', 'DOM is very large', 'Reduce unnecessary wrapper elements and off-screen DOM where practical.', `${data.domNodes} DOM nodes`);
+  check('perf-render-blocking-js', data.renderBlockingScripts > 0, 'medium', 'PERFORMANCE', 'Render-blocking scripts detected', 'Use defer, async, modules, or move non-critical scripts out of the critical rendering path.', `${data.renderBlockingScripts} blocking script${data.renderBlockingScripts === 1 ? '' : 's'}`);
+  check('perf-script-count', data.scriptCount > 35, 'low', 'PERFORMANCE', 'Page loads many script elements', 'Audit third-party and duplicated JavaScript.', `${data.scriptCount} script elements`);
+  check('perf-large-images', data.largeImages > 0, 'medium', 'PERFORMANCE', 'Large image transfers detected', 'Resize, compress, and use modern responsive image formats.', `${data.largeImages} image resource${data.largeImages === 1 ? '' : 's'} above 500 KB`);
+  if (data.vitals?.lcp) check('perf-lcp', data.vitals.lcp > 2500, 'high', 'PERFORMANCE', 'Largest Contentful Paint is slow', 'Improve the loading path for the largest above-the-fold content.', `${Math.round(data.vitals.lcp)}ms LCP`);
+  if (Number.isFinite(data.vitals?.cls)) check('perf-cls', data.vitals.cls > 0.1, 'high', 'PERFORMANCE', 'Layout shifts exceed the good CLS threshold', 'Reserve space for dynamic content and avoid late layout changes.', `${Number(data.vitals.cls).toFixed(3)} CLS`);
+  check('perf-image-dimensions', data.noDimensionImages > 0, 'low', 'PERFORMANCE', 'Images lack explicit dimensions', 'Set width and height or aspect-ratio to reduce layout shifts.', `${data.noDimensionImages} image${data.noDimensionImages === 1 ? '' : 's'}`);
+  check('perf-lazy-images', data.lazyCandidateImages > 0, 'low', 'PERFORMANCE', 'Off-screen images are not lazy-loaded', 'Lazy-load non-critical images below the fold.', `${data.lazyCandidateImages} candidate image${data.lazyCandidateImages === 1 ? '' : 's'}`);
+
+  // SEO / discoverability
+  check('seo-title-length', Boolean(data.title) && (data.title.length < 15 || data.title.length > 65), 'low', 'SEO', 'Page title length may be suboptimal', 'Keep titles descriptive and concise; roughly 15–65 characters is a practical review range.', `${data.title.length} characters`);
+  check('seo-description', !data.metaDescription, 'medium', 'SEO', 'Meta description is missing', 'Add a page-specific meta description for search and share previews.', 'No meta[name="description"]');
+  if (data.metaDescription) check('seo-description-length', data.metaDescription.length < 50 || data.metaDescription.length > 170, 'low', 'SEO', 'Meta description length may be suboptimal', 'Review the description for useful, concise search-result copy.', `${data.metaDescription.length} characters`);
+  check('seo-canonical', !data.canonical, 'low', 'SEO', 'Canonical URL is missing', 'Declare a canonical URL when duplicate or parameterized URLs are possible.', 'No rel="canonical" link');
+  check('seo-noindex', /\bnoindex\b/i.test(data.robots), 'medium', 'SEO', 'Page is marked noindex', 'Confirm that excluding this page from search indexing is intentional.', data.robots || 'noindex');
+  check('seo-og-title', !data.ogTitle, 'low', 'SEO', 'Open Graph title is missing', 'Add og:title for predictable social sharing previews.', 'No og:title');
+  check('seo-og-description', !data.ogDescription, 'low', 'SEO', 'Open Graph description is missing', 'Add og:description for predictable social sharing previews.', 'No og:description');
+
+  // Forms
+  if (data.formCount) {
+    check('form-submit-control', data.submitlessForms > 0, 'medium', 'FORMS', 'Form has no obvious submit control', 'Provide a clear submit action or verify the form intentionally submits another way.', `${data.submitlessForms} form${data.submitlessForms === 1 ? '' : 's'}`);
+    check('form-insecure-action', data.insecureForms > 0, 'critical', 'FORMS', 'HTTPS page submits a form over HTTP', 'Submit sensitive and user-entered data only over HTTPS.', `${data.insecureForms} insecure form action${data.insecureForms === 1 ? '' : 's'}`);
+    check('form-password-get', data.passwordFormsGet > 0, 'critical', 'FORMS', 'Password form uses GET', 'Use POST for password forms so credentials do not appear in URLs and logs.', `${data.passwordFormsGet} form${data.passwordFormsGet === 1 ? '' : 's'}`);
+  }
+  if (data.inputCount) {
+    check('form-email-type', data.emailWrongType > 0, 'low', 'FORMS', 'Email field may use the wrong input type', 'Use type="email" for email addresses to improve validation and mobile keyboards.', `${data.emailWrongType} likely email field${data.emailWrongType === 1 ? '' : 's'}`);
+    check('form-password-autocomplete', data.passwordNoAutocomplete > 0, 'low', 'FORMS', 'Password field has no autocomplete hint', 'Use current-password or new-password autocomplete tokens where appropriate.', `${data.passwordNoAutocomplete} password field${data.passwordNoAutocomplete === 1 ? '' : 's'}`);
+    check('form-required-aria', data.requiredNoAria > 0, 'medium', 'FORMS', 'Required state conflicts with ARIA', 'Keep native required state and aria-required semantics consistent.', `${data.requiredNoAria} conflicting field${data.requiredNoAria === 1 ? '' : 's'}`);
+  }
+
+  // UX / interaction hygiene
+  check('ux-dead-links', data.deadLinks > 0, 'medium', 'UX', 'Placeholder or dead links detected', 'Replace # and javascript:void placeholders with a real destination or a button.', `${data.deadLinks} link${data.deadLinks === 1 ? '' : 's'}`);
+  check('ux-vague-links', data.vagueLinks > 0, 'low', 'UX', 'Link text is vague out of context', 'Use destination-oriented link text instead of generic phrases such as “click here”.', `${data.vagueLinks} vague link${data.vagueLinks === 1 ? '' : 's'}`);
+  check('ux-blank-noopener', data.targetBlankUnsafe > 0, 'medium', 'UX', 'New-tab links omit noopener', 'Add rel="noopener" to links that open a new tab.', `${data.targetBlankUnsafe} link${data.targetBlankUnsafe === 1 ? '' : 's'}`);
+  check('ux-mixed-content', data.mixedContent > 0, 'high', 'UX', 'HTTPS page references insecure HTTP content', 'Serve page resources and destinations securely over HTTPS.', `${data.mixedContent} HTTP reference${data.mixedContent === 1 ? '' : 's'}`);
+
+  return {
+    issues: pageIssues,
+    links: data.links,
+    metrics: data,
+    finalUrl: finalUrl.href,
+    httpStatus: response?.status() || null,
+    checksRun,
+    checksPassed
+  };
 }
 
 export async function scanWebsite(rawUrl, options = {}) {
@@ -104,18 +309,20 @@ export async function scanWebsite(rawUrl, options = {}) {
   const maxPages = Math.max(1, Math.min(Number(options.maxPages) || 3, 5));
   const timeout = Math.max(5000, Math.min(Number(options.timeout) || 25000, 45000));
   const browser = await getBrowser();
-  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true, userAgent: 'BugHuntBot/0.2 (+website quality audit)' });
-  await context.route('**/*', async (route) => {
-    const requestUrl = route.request().url();
-    if (/^(data:|blob:|about:)/.test(requestUrl)) return route.continue();
-    try { await assertPublicUrl(requestUrl); return route.continue(); }
-    catch { return route.abort('blockedbyclient'); }
+  const context = await browser.newContext({
+    viewport: { width: 390, height: 844 },
+    deviceScaleFactor: 2,
+    isMobile: true,
+    hasTouch: true,
+    userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1 BugHunt/0.7'
   });
-
   const queue = [firstUrl];
   const visited = new Set();
   const allIssues = [];
   const pageMetrics = [];
+  let checksRun = 0;
+  let checksPassed = 0;
+
   try {
     while (queue.length && visited.size < maxPages) {
       const current = queue.shift();
@@ -126,23 +333,28 @@ export async function scanWebsite(rawUrl, options = {}) {
       try {
         const result = await inspectPage(page, current, timeout);
         allIssues.push(...result.issues);
-        pageMetrics.push({ url: current.href, finalUrl: result.finalUrl, httpStatus: result.httpStatus, ...result.metrics });
-        for (const href of result.links.slice(0, 40)) {
+        checksRun += result.checksRun;
+        checksPassed += result.checksPassed;
+        pageMetrics.push({ url: current.href, finalUrl: result.finalUrl, httpStatus: result.httpStatus, checksRun: result.checksRun, checksPassed: result.checksPassed, ...result.metrics });
+        for (const href of result.links.slice(0, 60)) {
           try {
             const candidate = new URL(href, current);
             candidate.hash = '';
-            if (candidate.origin === firstUrl.origin && !visited.has(`${candidate.origin}${candidate.pathname}`) && !/\.(pdf|zip|jpe?g|png|gif|svg|webp)$/i.test(candidate.pathname)) queue.push(candidate);
+            if (candidate.origin === firstUrl.origin && !visited.has(`${candidate.origin}${candidate.pathname}`) && !/\.(pdf|zip|jpe?g|png|gif|svg|webp|mp4|mp3|woff2?|ttf|ico)$/i.test(candidate.pathname)) queue.push(candidate);
           } catch {}
         }
       } catch (error) {
-        allIssues.push(issue('critical', 'RELIABILITY', 'Page could not be scanned', 'The automated browser could not complete navigation.', error.message.slice(0, 300), current.href));
+        allIssues.push(issue('critical', 'RELIABILITY', 'Page could not be scanned', 'The automated browser could not complete navigation.', error.message.slice(0, 300), current.href, 'rel-scan-failure'));
+        checksRun += 1;
       } finally { await page.close(); }
     }
   } finally { await context.close(); }
 
   const issues = deduplicate(allIssues);
-  const score = Math.max(0, 100 - issues.reduce((sum, item) => sum + severityWeight[item.severity], 0));
-  const counts = { critical: 0, major: 0, minor: 0, passed: Math.max(0, categories.length * 5 - issues.length) };
+  const rawPenalty = issues.reduce((sum, item) => sum + severityWeight[item.severity], 0);
+  const normalizedPenalty = Math.min(100, Math.round(rawPenalty / Math.max(1, visited.size)));
+  const score = Math.max(0, 100 - normalizedPenalty);
+  const counts = { critical: 0, major: 0, minor: 0, passed: checksPassed };
   for (const item of issues) {
     if (item.severity === 'critical') counts.critical += 1;
     else if (item.severity === 'high' || item.severity === 'medium') counts.major += 1;
@@ -151,15 +363,17 @@ export async function scanWebsite(rawUrl, options = {}) {
   return {
     scanId: options.scanId || crypto.randomUUID(),
     target: firstUrl.href,
-    browser: 'Chromium · mobile viewport',
+    browser: 'Chromium · mobile emulation',
     environment: options.environment || { browser: 'Chromium', viewport: { width: 390, height: 844 } },
     startedAt: new Date(started).toISOString(),
     completedAt: new Date().toISOString(),
     durationMs: Date.now() - started,
     pagesScanned: visited.size,
+    checksRun,
+    checksPassed,
     score,
     counts,
-    signals: categories.slice(0, 4).map((category) => ({ key: category.toLowerCase().replaceAll(' ', '_'), label: category.replace(/\b\w/g, (char) => char.toUpperCase()), score: scoreFor(issues, category) })),
+    signals: categories.map((category) => ({ key: category.toLowerCase().replaceAll(' ', '_'), label: category.replace(/\b\w/g, (char) => char.toUpperCase()), score: scoreFor(issues, category) })),
     issues,
     pages: pageMetrics
   };

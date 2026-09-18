@@ -286,7 +286,7 @@
     const title = document.createElement('h4');
     title.textContent = item.title;
     const detail = document.createElement('p');
-    detail.textContent = item.evidence ? `${item.detail} Evidence: ${item.evidence}` : item.detail;
+    detail.textContent = `${item.detail}${item.evidence ? ` Evidence: ${item.evidence}` : ''}${item.page ? ` · ${new URL(item.page).pathname || '/'}` : ''}`;
     body.append(title, detail);
     const tag = document.createElement('span');
     tag.className = 'tag';
@@ -324,7 +324,7 @@
     const regression = data.regression && !data.regression.baseline
       ? ` · score ${data.regression.scoreDelta >= 0 ? '+' : ''}${data.regression.scoreDelta} · ${data.regression.newIssues} new / ${data.regression.resolvedIssues} resolved`
       : '';
-    $('#reportMeta').textContent = `${data.pagesScanned} page${data.pagesScanned === 1 ? '' : 's'} scanned in ${(data.durationMs / 1000).toFixed(1)}s · ${data.browser}${regression}`;
+    $('#reportMeta').textContent = `${data.pagesScanned} page${data.pagesScanned === 1 ? '' : 's'} · ${data.checksRun ?? '—'} checks · ${(data.durationMs / 1000).toFixed(1)}s · ${data.browser}${regression}`;
     $('#scoreValue').textContent = data.score;
     $('#scoreRing').style.setProperty('--score-angle', `${data.score}%`);
     $('#scoreRing').setAttribute('aria-label', `Quality score ${data.score} out of 100`);
@@ -339,7 +339,7 @@
     const issues = $('#issues');
     issues.replaceChildren();
     if (data.issues.length === 0) addIssue(issues, { severity: 'low', category: 'QA', title: 'No automated issues found', detail: 'Continue with exploratory and human accessibility testing.' });
-    data.issues.slice(0, 12).forEach((item) => addIssue(issues, item));
+    data.issues.forEach((item) => addIssue(issues, item));
 
     const breakdown = $('#breakdown');
     breakdown.replaceChildren();

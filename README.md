@@ -92,3 +92,22 @@ For an internet-scale commercial service, run browser workers in disposable sand
 - `dist/` — responsive front end
 - `test/` — security-focused unit tests
 - `Dockerfile` — production container
+
+## v0.7.0 — QA Engine expansion
+
+The scanner now executes a broader browser-based QA pass intended as a foundation for progressively automating repetitive manual QA work.
+
+Current categories:
+- Accessibility: document language/title, H1 and heading order, image alt text, accessible control/link names, duplicate IDs, iframe titles, table headers, main landmark, skip navigation, autofocus.
+- Mobile UX: viewport configuration, touch-target sizing, horizontal overflow, mobile form text sizing, large fixed/sticky obstructions.
+- Reliability: document/HTTP failures, broken images, failed network requests, HTTP-error resources, console errors, uncaught JavaScript exceptions, redirect origin changes.
+- Performance/Core Web Vitals: TTFB, DOMContentLoaded, load timing, transfer size, request count, DOM size, render-blocking JS, script count, large images, LCP, CLS, image dimensions, lazy-loading opportunities.
+- Security: CSP, HSTS, X-Content-Type-Options, Referrer-Policy, Permissions-Policy, framing/clickjacking protection.
+- SEO/discoverability: title length, meta description presence/length, canonical URL, noindex detection, Open Graph title/description.
+- Forms: submit controls, insecure actions, password-over-GET, email input type, password autocomplete, required/ARIA consistency.
+- UX/interaction hygiene: placeholder/dead links, vague link text, unsafe new-tab links, mixed-content references.
+
+Reports now include `checksRun` and `checksPassed`, render every detected issue, and preserve findings per page instead of collapsing same-title findings across the whole site. Regression fingerprints therefore remain page-aware.
+
+### Scope note
+BugHunt v0.7.0 is substantially broader than v0.6.1 but it does not claim to replace all human QA. High-value future layers include authenticated user-flow recording/replay, visual regression baselines, API contract testing, cross-browser/device matrices, deterministic test data, AI-assisted exploratory agents, and human-verification workflows for subjective usability and complex accessibility findings.

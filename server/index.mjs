@@ -280,7 +280,7 @@ const server = createServer(async (request, response) => {
       actor = await resolveActor(request);
       scanId = crypto.randomUUID();
       const environment = {
-        crawlerVersion: '0.6.1',
+        crawlerVersion: '0.7.0',
         browser: 'Chromium via Playwright 1.63.0',
         viewport: { width: 390, height: 844, deviceScaleFactor: 2, mobile: true },
         node: process.version,
