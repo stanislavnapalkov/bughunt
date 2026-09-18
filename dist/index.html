@@ -100,6 +100,17 @@
             <button class="button button-secondary" type="button" id="newScan">Scan another site</button>
           </aside>
         </div>
+        <article class="coverage-card" id="coverageCard">
+          <div class="coverage-head">
+            <div><p class="kicker">TEST COVERAGE</p><h3>Exactly what BugHunt tested</h3><p id="crawlNotice">Every executed automated check is listed below.</p></div>
+            <div class="coverage-stats" id="coverageStats"></div>
+          </div>
+          <div class="test-catalog" id="testCatalog"></div>
+          <details class="page-coverage">
+            <summary><span>Scanned pages</span><strong id="pageCoverageCount">0</strong></summary>
+            <div class="page-list" id="pageList"></div>
+          </details>
+        </article>
       </div>
     </section>
 

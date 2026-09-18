@@ -46,7 +46,7 @@ The same container serves the website and API, so no cross-origin configuration 
 
 Copy `.env.example` to `.env` and adjust:
 
-- `MAX_PAGES` — same-origin pages per scan, capped at 5
+- `MAX_PAGES` — maximum discoverable same-origin HTML pages per scan. Default: 250; hard safety cap: 1000. BugHunt crawls sitemap URLs plus internal links until the crawl queue is exhausted or the configured safety limit is reached.
 - `MAX_CONCURRENT_SCANS` — active Chromium contexts, default 2
 - `RATE_LIMIT_PER_MINUTE` — requests accepted per client IP
 - `NAVIGATION_TIMEOUT_MS` — per-page timeout, capped at 45 seconds
@@ -93,7 +93,7 @@ For an internet-scale commercial service, run browser workers in disposable sand
 - `test/` — security-focused unit tests
 - `Dockerfile` — production container
 
-## v0.7.0 — QA Engine expansion
+## v0.7.1 — Site-wide crawl + transparent test catalog
 
 The scanner now executes a broader browser-based QA pass intended as a foundation for progressively automating repetitive manual QA work.
 
@@ -110,4 +110,4 @@ Current categories:
 Reports now include `checksRun` and `checksPassed`, render every detected issue, and preserve findings per page instead of collapsing same-title findings across the whole site. Regression fingerprints therefore remain page-aware.
 
 ### Scope note
-BugHunt v0.7.0 is substantially broader than v0.6.1 but it does not claim to replace all human QA. High-value future layers include authenticated user-flow recording/replay, visual regression baselines, API contract testing, cross-browser/device matrices, deterministic test data, AI-assisted exploratory agents, and human-verification workflows for subjective usability and complex accessibility findings.
+BugHunt v0.7.1 scans the discoverable public same-origin site rather than stopping after three pages, and each report exposes the exact automated test catalog with per-test run/pass/fail counts plus the list of scanned pages. It includes 63 distinct automated check types. It still does not claim to replace all human QA. High-value future layers include authenticated user-flow recording/replay, visual regression baselines, API contract testing, cross-browser/device matrices, deterministic test data, AI-assisted exploratory agents, and human-verification workflows for subjective usability and complex accessibility findings.

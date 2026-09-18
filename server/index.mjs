@@ -12,7 +12,7 @@ import { assertPublicUrl, isAllowedOrigin } from './security.mjs';
 const root = fileURLToPath(new URL('../dist/', import.meta.url));
 const port = Number(process.env.PORT || 3000);
 const host = process.env.HOST || '0.0.0.0';
-const maxPages = Number(process.env.MAX_PAGES || 3);
+const maxPages = Number(process.env.MAX_PAGES || 250);
 const maxConcurrent = Number(process.env.MAX_CONCURRENT_SCANS || 2);
 const rateLimit = Number(process.env.RATE_LIMIT_PER_MINUTE || 8);
 const timeout = Number(process.env.NAVIGATION_TIMEOUT_MS || 25000);

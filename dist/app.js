@@ -314,6 +314,92 @@
     parent.append(wrapper);
   }
 
+
+  function renderCoverage(data) {
+    const stats = $('#coverageStats');
+    stats.replaceChildren();
+    const tests = Array.isArray(data.testCatalog) ? data.testCatalog : [];
+    const uniqueTests = tests.length;
+    const failedTests = tests.filter((item) => Number(item.failed) > 0).length;
+    addMetric(stats, 'Test types', uniqueTests, '');
+    addMetric(stats, 'Executed', data.checksRun ?? 0, '');
+    addMetric(stats, 'Passed', data.checksPassed ?? data.counts?.passed ?? 0, 'good');
+    addMetric(stats, 'Test types failing', failedTests, failedTests ? 'warn' : 'good');
+
+    const complete = data.crawlComplete !== false;
+    const discovered = Number(data.discoveredPages || data.pagesScanned || 0);
+    const pageLimit = Number(data.pageLimit || 0);
+    $('#crawlNotice').textContent = complete
+      ? `Site crawl completed: ${data.pagesScanned} internal page${data.pagesScanned === 1 ? '' : 's'} scanned. Sitemap and internal links are used for discovery.`
+      : `Safety limit reached: ${data.pagesScanned} of at least ${discovered} discovered internal pages were scanned${pageLimit ? ` (limit ${pageLimit})` : ''}. Raise MAX_PAGES to scan more.`;
+
+    const catalog = $('#testCatalog');
+    catalog.replaceChildren();
+    const groups = new Map();
+    tests.forEach((item) => {
+      if (!groups.has(item.category)) groups.set(item.category, []);
+      groups.get(item.category).push(item);
+    });
+    for (const [category, items] of groups) {
+      const details = document.createElement('details');
+      details.className = 'test-group';
+      if (items.some((item) => item.failed > 0)) details.open = true;
+      const summary = document.createElement('summary');
+      const label = document.createElement('span');
+      label.textContent = category;
+      const groupFailures = items.reduce((sum, item) => sum + Number(item.failed || 0), 0);
+      const meta = document.createElement('strong');
+      meta.textContent = `${items.length} tests · ${groupFailures ? `${groupFailures} failures` : 'all passing'}`;
+      summary.append(label, meta);
+      details.append(summary);
+      const list = document.createElement('div');
+      list.className = 'test-list';
+      for (const item of items) {
+        const row = document.createElement('div');
+        row.className = `test-row ${item.failed ? 'has-failure' : 'passed'}`;
+        const body = document.createElement('div');
+        const title = document.createElement('h4');
+        title.textContent = item.title;
+        const desc = document.createElement('p');
+        desc.textContent = item.detail || item.checkId;
+        body.append(title, desc);
+        const result = document.createElement('div');
+        result.className = 'test-result';
+        const status = document.createElement('strong');
+        status.textContent = item.failed ? `${item.failed} failed` : 'Passed';
+        const count = document.createElement('span');
+        count.textContent = `${item.run} run · ${item.passed} pass`;
+        result.append(status, count);
+        row.append(body, result);
+        list.append(row);
+      }
+      details.append(list);
+      catalog.append(details);
+    }
+    if (!tests.length) {
+      const emptyCatalog = document.createElement('p');
+      emptyCatalog.className = 'coverage-empty';
+      emptyCatalog.textContent = 'This older report does not contain the per-test catalog. Run a new scan with BugHunt v0.7.1.';
+      catalog.append(emptyCatalog);
+    }
+
+    const pageList = $('#pageList');
+    pageList.replaceChildren();
+    const pages = Array.isArray(data.pages) ? data.pages : [];
+    $('#pageCoverageCount').textContent = `${pages.length}`;
+    for (const page of pages) {
+      const row = document.createElement('div');
+      row.className = 'page-row';
+      const path = document.createElement('code');
+      try { const u = new URL(page.finalUrl || page.url); path.textContent = `${u.pathname}${u.search}` || '/'; }
+      catch { path.textContent = page.url || 'Unknown page'; }
+      const meta = document.createElement('span');
+      meta.textContent = `${page.httpStatus || '—'} · ${page.checksRun || 0} checks · ${page.checksPassed || 0} passed`;
+      row.append(path, meta);
+      pageList.append(row);
+    }
+  }
+
   function renderReport(data) {
     latestReport = data;
     if (data.scanId && data.persisted !== false) {
@@ -344,6 +430,7 @@
     const breakdown = $('#breakdown');
     breakdown.replaceChildren();
     data.signals.forEach((signal) => addSignal(breakdown, signal));
+    renderCoverage(data);
     progress.hidden = true;
     report.hidden = false;
     report.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -369,7 +456,7 @@
     activeShareToken = '';
     beginProgress(url);
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 75000);
+    const timeout = setTimeout(() => controller.abort(), 10 * 60_000);
     try {
       const response = await fetch('/api/scan', {
         method: 'POST',

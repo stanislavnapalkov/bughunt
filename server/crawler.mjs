@@ -38,11 +38,13 @@ async function inspectPage(page, target, timeout) {
   const badResponses = [];
   let checksRun = 0;
   let checksPassed = 0;
+  const checkResults = [];
 
   const check = (checkId, failed, severity, category, title, detail, evidence = '') => {
     checksRun += 1;
     if (failed) pageIssues.push(issue(severity, category, title, detail, evidence, target.href, checkId));
     else checksPassed += 1;
+    checkResults.push({ checkId, severity, category, title, detail, passed: !failed, page: target.href });
   };
 
   page.on('requestfailed', (request) => failedRequests.push(`${request.method()} ${request.url()} — ${request.failure()?.errorText || 'failed'}`));
@@ -299,14 +301,111 @@ async function inspectPage(page, target, timeout) {
     finalUrl: finalUrl.href,
     httpStatus: response?.status() || null,
     checksRun,
-    checksPassed
+    checksPassed,
+    checks: checkResults
   };
+}
+
+
+function crawlKey(url) {
+  const normalized = new URL(url.href);
+  normalized.hash = '';
+  for (const key of [...normalized.searchParams.keys()]) {
+    if (/^(utm_|fbclid$|gclid$|mc_|ref$|source$)/i.test(key)) normalized.searchParams.delete(key);
+  }
+  normalized.searchParams.sort();
+  let pathname = normalized.pathname.replace(/\/{2,}/g, '/');
+  if (pathname.length > 1) pathname = pathname.replace(/\/$/, '');
+  return `${normalized.origin}${pathname}${normalized.search}`;
+}
+
+function isCrawlableUrl(candidate, origin) {
+  if (!['http:', 'https:'].includes(candidate.protocol)) return false;
+  if (candidate.origin !== origin) return false;
+  if (/\.(?:pdf|zip|rar|7z|jpe?g|png|gif|svg|webp|avif|mp4|mov|mp3|wav|woff2?|ttf|eot|ico|xml|json)(?:$|\?)/i.test(candidate.pathname)) return false;
+  return true;
+}
+
+function decodeXml(value) {
+  return String(value || '')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'");
+}
+
+async function discoverSitemapUrls(context, firstUrl, limit) {
+  const pageUrls = [];
+  const sitemapQueue = [new URL('/sitemap.xml', firstUrl.origin).href];
+  const seenSitemaps = new Set();
+  try {
+    const robots = await context.request.get(new URL('/robots.txt', firstUrl.origin).href, { timeout: 5000, failOnStatusCode: false });
+    if (robots.ok()) {
+      const text = await robots.text();
+      for (const match of text.matchAll(/^\s*Sitemap:\s*(\S+)/gim)) sitemapQueue.push(match[1]);
+    }
+  } catch {}
+
+  while (sitemapQueue.length && seenSitemaps.size < 12 && pageUrls.length < limit) {
+    const sitemapUrl = sitemapQueue.shift();
+    let parsed;
+    try { parsed = new URL(sitemapUrl, firstUrl); } catch { continue; }
+    if (parsed.origin !== firstUrl.origin || seenSitemaps.has(parsed.href)) continue;
+    seenSitemaps.add(parsed.href);
+    try {
+      const response = await context.request.get(parsed.href, { timeout: 7000, failOnStatusCode: false });
+      if (!response.ok()) continue;
+      const body = await response.text();
+      const locs = [...body.matchAll(/<loc(?:\s[^>]*)?>([\s\S]*?)<\/loc>/gi)].map((match) => decodeXml(match[1].trim())).filter(Boolean);
+      const isIndex = /<sitemapindex\b/i.test(body);
+      for (const loc of locs) {
+        let candidate;
+        try { candidate = new URL(loc, firstUrl); candidate.hash = ''; } catch { continue; }
+        if (candidate.origin !== firstUrl.origin) continue;
+        if (isIndex || /\.xml(?:$|\?)/i.test(candidate.pathname)) {
+          if (!seenSitemaps.has(candidate.href)) sitemapQueue.push(candidate.href);
+        } else if (isCrawlableUrl(candidate, firstUrl.origin)) {
+          pageUrls.push(candidate);
+          if (pageUrls.length >= limit) break;
+        }
+      }
+    } catch {}
+  }
+  return pageUrls;
+}
+
+function buildTestCatalog(checks) {
+  const catalog = new Map();
+  for (const item of checks) {
+    const current = catalog.get(item.checkId) || {
+      checkId: item.checkId,
+      category: item.category,
+      severity: item.severity,
+      title: item.title,
+      detail: item.detail,
+      run: 0,
+      passed: 0,
+      failed: 0,
+      pages: new Set()
+    };
+    current.run += 1;
+    if (item.passed) current.passed += 1;
+    else current.failed += 1;
+    if (item.page) current.pages.add(item.page);
+    catalog.set(item.checkId, current);
+  }
+  return [...catalog.values()].map((item) => ({ ...item, pages: item.pages.size })).sort((a, b) => {
+    const categoryOrder = categories.indexOf(a.category) - categories.indexOf(b.category);
+    return categoryOrder || a.title.localeCompare(b.title);
+  });
 }
 
 export async function scanWebsite(rawUrl, options = {}) {
   const started = Date.now();
   const firstUrl = await assertPublicUrl(rawUrl);
-  const maxPages = Math.max(1, Math.min(Number(options.maxPages) || 3, 5));
+  const requestedMaxPages = Number(options.maxPages);
+  const maxPages = Math.max(1, Math.min(Number.isFinite(requestedMaxPages) && requestedMaxPages > 0 ? Math.floor(requestedMaxPages) : 250, 1000));
   const timeout = Math.max(5000, Math.min(Number(options.timeout) || 25000, 45000));
   const browser = await getBrowser();
   const context = await browser.newContext({
@@ -317,16 +416,24 @@ export async function scanWebsite(rawUrl, options = {}) {
     userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1 BugHunt/0.7'
   });
   const queue = [firstUrl];
+  const queued = new Set([crawlKey(firstUrl)]);
   const visited = new Set();
   const allIssues = [];
+  const allChecks = [];
   const pageMetrics = [];
   let checksRun = 0;
   let checksPassed = 0;
 
+  const sitemapUrls = await discoverSitemapUrls(context, firstUrl, maxPages);
+  for (const candidate of sitemapUrls) {
+    const key = crawlKey(candidate);
+    if (!queued.has(key)) { queued.add(key); queue.push(candidate); }
+  }
+
   try {
     while (queue.length && visited.size < maxPages) {
       const current = queue.shift();
-      const key = `${current.origin}${current.pathname}`;
+      const key = crawlKey(current);
       if (visited.has(key)) continue;
       visited.add(key);
       const page = await context.newPage();
@@ -335,17 +442,24 @@ export async function scanWebsite(rawUrl, options = {}) {
         allIssues.push(...result.issues);
         checksRun += result.checksRun;
         checksPassed += result.checksPassed;
+        allChecks.push(...result.checks);
         pageMetrics.push({ url: current.href, finalUrl: result.finalUrl, httpStatus: result.httpStatus, checksRun: result.checksRun, checksPassed: result.checksPassed, ...result.metrics });
-        for (const href of result.links.slice(0, 60)) {
+        for (const href of result.links) {
           try {
             const candidate = new URL(href, current);
             candidate.hash = '';
-            if (candidate.origin === firstUrl.origin && !visited.has(`${candidate.origin}${candidate.pathname}`) && !/\.(pdf|zip|jpe?g|png|gif|svg|webp|mp4|mp3|woff2?|ttf|ico)$/i.test(candidate.pathname)) queue.push(candidate);
+            if (!isCrawlableUrl(candidate, firstUrl.origin)) continue;
+            const candidateKey = crawlKey(candidate);
+            if (!visited.has(candidateKey) && !queued.has(candidateKey)) {
+              queued.add(candidateKey);
+              queue.push(candidate);
+            }
           } catch {}
         }
       } catch (error) {
         allIssues.push(issue('critical', 'RELIABILITY', 'Page could not be scanned', 'The automated browser could not complete navigation.', error.message.slice(0, 300), current.href, 'rel-scan-failure'));
         checksRun += 1;
+        allChecks.push({ checkId: 'rel-scan-failure', severity: 'critical', category: 'RELIABILITY', title: 'Page could not be scanned', detail: 'The automated browser could not complete navigation.', passed: false, page: current.href });
       } finally { await page.close(); }
     }
   } finally { await context.close(); }
@@ -369,12 +483,16 @@ export async function scanWebsite(rawUrl, options = {}) {
     completedAt: new Date().toISOString(),
     durationMs: Date.now() - started,
     pagesScanned: visited.size,
+    discoveredPages: queued.size,
+    pageLimit: maxPages,
+    crawlComplete: queue.length === 0,
     checksRun,
     checksPassed,
     score,
     counts,
     signals: categories.map((category) => ({ key: category.toLowerCase().replaceAll(' ', '_'), label: category.replace(/\b\w/g, (char) => char.toUpperCase()), score: scoreFor(issues, category) })),
     issues,
+    testCatalog: buildTestCatalog(allChecks),
     pages: pageMetrics
   };
 }
