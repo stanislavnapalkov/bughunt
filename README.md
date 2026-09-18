@@ -46,7 +46,7 @@ The same container serves the website and API, so no cross-origin configuration 
 
 Copy `.env.example` to `.env` and adjust:
 
-- `MAX_PAGES` — maximum discoverable same-origin HTML pages per scan. Default: 250; hard safety cap: 1000. BugHunt crawls sitemap URLs plus internal links until the crawl queue is exhausted or the configured safety limit is reached.
+- `BUGHUNT_MAX_PAGES` — maximum discoverable same-origin HTML pages per scan. Default: 250; hard safety cap: 1000. The legacy `MAX_PAGES` variable is intentionally ignored so an old Render value such as `MAX_PAGES=3` cannot silently truncate site-wide scans. BugHunt crawls sitemap URLs plus internal links until the crawl queue is exhausted or the configured safety limit is reached.
 - `MAX_CONCURRENT_SCANS` — active Chromium contexts, default 2
 - `RATE_LIMIT_PER_MINUTE` — requests accepted per client IP
 - `NAVIGATION_TIMEOUT_MS` — per-page timeout, capped at 45 seconds
@@ -111,3 +111,8 @@ Reports now include `checksRun` and `checksPassed`, render every detected issue,
 
 ### Scope note
 BugHunt v0.7.1 scans the discoverable public same-origin site rather than stopping after three pages, and each report exposes the exact automated test catalog with per-test run/pass/fail counts plus the list of scanned pages. It includes 63 distinct automated check types. It still does not claim to replace all human QA. High-value future layers include authenticated user-flow recording/replay, visual regression baselines, API contract testing, cross-browser/device matrices, deterministic test data, AI-assisted exploratory agents, and human-verification workflows for subjective usability and complex accessibility findings.
+
+
+## v0.7.2 — Render page-limit fix
+
+BugHunt now ignores the legacy `MAX_PAGES` environment variable and uses `BUGHUNT_MAX_PAGES` instead. This prevents older Render deployments that still have `MAX_PAGES=3` from truncating scans at three pages. Default is 250 pages.

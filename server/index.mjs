@@ -12,7 +12,8 @@ import { assertPublicUrl, isAllowedOrigin } from './security.mjs';
 const root = fileURLToPath(new URL('../dist/', import.meta.url));
 const port = Number(process.env.PORT || 3000);
 const host = process.env.HOST || '0.0.0.0';
-const maxPages = Number(process.env.MAX_PAGES || 250);
+const configuredMaxPages = Number(process.env.BUGHUNT_MAX_PAGES || 250);
+const maxPages = Number.isFinite(configuredMaxPages) && configuredMaxPages > 0 ? Math.min(Math.floor(configuredMaxPages), 1000) : 250;
 const maxConcurrent = Number(process.env.MAX_CONCURRENT_SCANS || 2);
 const rateLimit = Number(process.env.RATE_LIMIT_PER_MINUTE || 8);
 const timeout = Number(process.env.NAVIGATION_TIMEOUT_MS || 25000);
@@ -280,7 +281,7 @@ const server = createServer(async (request, response) => {
       actor = await resolveActor(request);
       scanId = crypto.randomUUID();
       const environment = {
-        crawlerVersion: '0.7.0',
+        crawlerVersion: '0.7.2',
         browser: 'Chromium via Playwright 1.63.0',
         viewport: { width: 390, height: 844, deviceScaleFactor: 2, mobile: true },
         node: process.version,
