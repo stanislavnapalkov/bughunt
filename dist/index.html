@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#071018">
+  <meta name="description" content="BugHunt turns website quality checks into clear, replayable bug reports.">
+  <meta name="referrer" content="strict-origin-when-cross-origin">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; upgrade-insecure-requests">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%23ff5a36'/%3E%3Cpath d='M20 26h24v18a12 12 0 0 1-24 0V26Zm5-8 7 8 7-8M14 34h6m24 0h6M16 48l7-3m25 3-7-3' fill='none' stroke='%23071018' stroke-width='5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+  <title>BugHunt — See what’s broken</title>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to scanner</a>
+  <header class="site-header">
+    <a class="brand" href="#top" aria-label="BugHunt home">
+      <span class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 32 32"><path d="M9 13h14v9a7 7 0 0 1-14 0v-9Zm3-5 4 5 4-5M5 17h4m14 0h4M6 25l4-2m16 2-4-2"/></svg>
+      </span>
+      <span>BugHunt</span>
+    </a>
+    <nav aria-label="Primary navigation">
+      <a href="#how">How it works</a>
+      <a href="#battle">Battle</a>
+      <a href="#pricing">Pricing</a>
+    </nav>
+    <button class="button button-quiet" type="button" data-scroll-scan>Run a scan</button>
+  </header>
+
+  <main id="main">
+    <section class="hero" id="top" aria-labelledby="hero-title">
+      <div class="eyebrow"><span></span> AI-assisted website QA</div>
+      <h1 id="hero-title">See what’s <em>broken.</em><br>Fix what matters.</h1>
+      <p class="hero-copy">Paste a public URL. BugHunt turns technical checks into prioritized, developer-ready bug reports.</p>
+
+      <form class="scan-form" id="scanForm" novalidate>
+        <label for="urlInput">Website URL</label>
+        <div class="url-control">
+          <span aria-hidden="true">↗</span>
+          <input id="urlInput" name="url" type="url" inputmode="url" autocomplete="url" placeholder="https://yourwebsite.com" maxlength="2048" required>
+          <button class="button button-primary" type="submit">Hunt bugs <span aria-hidden="true">→</span></button>
+        </div>
+        <p class="field-message" id="urlMessage" aria-live="polite">Public pages only. BugHunt will open the page in an isolated browser session.</p>
+      </form>
+
+      <div class="trust-row" aria-label="Scan categories">
+        <span>Performance</span><span>Accessibility</span><span>Mobile UX</span><span>Security headers</span>
+      </div>
+    </section>
+
+    <section class="scan-stage" id="scanner" aria-live="polite">
+      <div class="scan-empty" id="scanEmpty">
+        <div class="radar" aria-hidden="true"><span></span></div>
+        <div>
+          <p class="kicker">READY TO HUNT</p>
+          <h2>Your quality report starts here</h2>
+          <p>Enter a URL above to preview the BugHunt reporting experience.</p>
+        </div>
+      </div>
+
+      <div class="scan-progress" id="scanProgress" hidden>
+        <div class="progress-top"><span>Inspecting <strong id="scanHost">website</strong></span><span id="scanPercent">0%</span></div>
+        <div class="progress-track"><span id="scanBar"></span></div>
+        <ul class="scan-steps" aria-label="Scan progress">
+          <li class="active">Opening page</li><li>Checking structure</li><li>Testing mobile UX</li><li>Writing report</li>
+        </ul>
+      </div>
+
+      <div class="report" id="report" hidden>
+        <div class="report-head">
+          <div>
+            <div class="eyebrow"><span></span> Preview report</div>
+            <h2 id="reportDomain">yourwebsite.com</h2>
+            <p id="reportMeta">Live browser scan with evidence collected by Playwright.</p>
+          </div>
+          <div class="score-ring" id="scoreRing" role="img" aria-label="Quality score 82 out of 100">
+            <strong id="scoreValue">82</strong><span>/ 100</span>
+          </div>
+        </div>
+        <div class="metrics" id="metrics"></div>
+        <div class="report-grid">
+          <article class="issues-card">
+            <div class="section-title"><div><p class="kicker">PRIORITY QUEUE</p><h3>Issues worth fixing</h3></div><button class="icon-button" id="copyReport" type="button" aria-label="Copy report summary" title="Copy report">⧉</button></div>
+            <div id="issues"></div>
+          </article>
+          <aside class="breakdown-card">
+            <p class="kicker">QUALITY SIGNALS</p>
+            <h3>Score breakdown</h3>
+            <div id="breakdown"></div>
+            <button class="button button-secondary" type="button" id="newScan">Scan another site</button>
+          </aside>
+        </div>
+      </div>
+    </section>
+
+    <section class="how" id="how">
+      <div class="section-intro">
+        <p class="kicker">FROM URL TO ACTION</p>
+        <h2>QA without the fog.</h2>
+        <p>Clear evidence, sensible priorities, and language the whole team can understand.</p>
+      </div>
+      <div class="steps">
+        <article><span>01</span><h3>Paste a URL</h3><p>Start from any public page. No extension or code snippet required.</p></article>
+        <article><span>02</span><h3>Follow real flows</h3><p>Check structure, usability, accessibility, speed, and safety signals.</p></article>
+        <article><span>03</span><h3>Ship the fix</h3><p>Turn findings into clear reports your designer or developer can act on.</p></article>
+      </div>
+    </section>
+
+    <section class="battle" id="battle">
+      <div class="battle-copy">
+        <p class="kicker">WEBSITE BATTLE</p>
+        <h2>Two sites enter.<br>One experience wins.</h2>
+        <p>Compare competitors across the signals customers actually feel—then share the scoreboard.</p>
+        <button class="button button-light" type="button" id="tryBattle">Try sample battle <span aria-hidden="true">→</span></button>
+      </div>
+      <div class="battle-board" aria-label="Sample website comparison">
+        <div class="versus"><span>ACME</span><b>VS</b><span>NOVA</span></div>
+        <div class="battle-row"><span>Performance</span><strong>94</strong><i><u style="width:94%"></u></i><strong>87</strong></div>
+        <div class="battle-row"><span>Accessibility</span><strong>89</strong><i><u style="width:89%"></u></i><strong>92</strong></div>
+        <div class="battle-row"><span>Mobile UX</span><strong>96</strong><i><u style="width:96%"></u></i><strong>84</strong></div>
+        <div class="winner"><span>Overall winner</span><strong>ACME · 93</strong></div>
+      </div>
+    </section>
+
+    <section class="pricing" id="pricing">
+      <div class="section-intro">
+        <p class="kicker">START SMALL, SCALE WHEN READY</p>
+        <h2>Simple pricing.</h2>
+      </div>
+      <div class="price-grid">
+        <article><p>FREE</p><h3>$0 <span>/ month</span></h3><ul><li>3 preview scans</li><li>Public share card</li><li>Core quality checks</li></ul><button class="button button-secondary" type="button" data-scroll-scan>Start hunting</button></article>
+        <article class="featured"><div class="plan-badge">MOST POPULAR</div><p>PRO</p><h3>$19 <span>/ month</span></h3><ul><li>50 live scans</li><li>Private projects</li><li>Exportable reports</li><li>Mobile viewport testing</li></ul><button class="button button-primary" type="button" data-scroll-scan>Start with Pro</button></article>
+        <article><p>TEAM</p><h3>$79 <span>/ month</span></h3><ul><li>Continuous monitoring</li><li>Jira, Linear & Slack</li><li>Shared workspaces</li><li>Regression history</li></ul><button class="button button-secondary" type="button" data-scroll-scan>Explore Team</button></article>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <a class="brand" href="#top"><span class="brand-mark" aria-hidden="true">BH</span><span>BugHunt</span></a>
+    <p>Website quality, explained clearly.</p>
+    <p>© <span id="year"></span> BugHunt</p>
+  </footer>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <script src="./app.js" defer></script>
+</body>
+</html>
