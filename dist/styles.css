@@ -205,3 +205,9 @@ footer { display: grid; grid-template-columns: 1fr auto 1fr; align-items: center
   .history-item { grid-template-columns: minmax(0,1fr) auto; }.history-delta { text-align: right; }.history-item .button { grid-column: 1/-1; width: 100%; }
 }
 @media (prefers-reduced-motion: reduce) { *,*::before,*::after { scroll-behavior: auto !important; animation-duration: .01ms !important; transition-duration: .01ms !important; } }
+
+.build-badge{position:fixed;right:12px;bottom:10px;z-index:9999;font:600 11px/1.2 ui-monospace,SFMono-Regular,Menlo,monospace;letter-spacing:.04em;color:#c8d0dc;background:rgba(10,15,24,.78);border:1px solid rgba(255,255,255,.12);border-radius:999px;padding:6px 9px;backdrop-filter:blur(8px)}
+
+.run-scan-button.is-running { position: relative; padding-left: 1.9rem; }
+.run-scan-button.is-running::before { content: ''; position: absolute; left: .75rem; top: 50%; width: .55rem; height: .55rem; border-radius: 999px; background: currentColor; transform: translateY(-50%); animation: running-pulse 1.25s ease-in-out infinite; }
+@keyframes running-pulse { 0%,100% { opacity: .35; transform: translateY(-50%) scale(.8); } 50% { opacity: 1; transform: translateY(-50%) scale(1.1); } }

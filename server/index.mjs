@@ -15,7 +15,7 @@ const host = process.env.HOST || '0.0.0.0';
 const configuredMaxPages = Number(process.env.BUGHUNT_MAX_PAGES || 250);
 const maxPages = Number.isFinite(configuredMaxPages) && configuredMaxPages > 0 ? Math.min(Math.floor(configuredMaxPages), 1000) : 250;
 const configuredMaxConcurrent = Number(process.env.BUGHUNT_MAX_CONCURRENT_SCANS || process.env.MAX_CONCURRENT_SCANS || 1);
-const maxConcurrent = Number.isFinite(configuredMaxConcurrent) && configuredMaxConcurrent > 0 ? Math.min(Math.floor(configuredMaxConcurrent), 4) : 1;
+const maxConcurrentScans = Number.isFinite(configuredMaxConcurrent) && configuredMaxConcurrent > 0 ? Math.min(Math.floor(configuredMaxConcurrent), 4) : 1;
 const configuredMaxQueue = Number(process.env.BUGHUNT_MAX_SCAN_QUEUE || 20);
 const maxScanQueue = Number.isFinite(configuredMaxQueue) && configuredMaxQueue > 0 ? Math.min(Math.floor(configuredMaxQueue), 100) : 20;
 const rateLimit = Number(process.env.RATE_LIMIT_PER_MINUTE || 8);
@@ -27,6 +27,7 @@ const pageConcurrency = Number.isFinite(configuredPageConcurrency) && configured
 const allowedOrigins = (process.env.ALLOWED_ORIGINS || '').split(',').map((value) => value.trim()).filter(Boolean);
 const apiToken = process.env.API_TOKEN || '';
 const appBaseUrl = (process.env.APP_BASE_URL || '').trim().replace(/\/$/, '');
+const appVersion = '0.7.7';
 const requests = new Map();
 const authRequests = new Map();
 const scanProgress = new Map();
@@ -47,7 +48,7 @@ const securityHeaders = {
 };
 
 function sendJson(response, status, payload, origin = '', extraHeaders = {}) {
-  response.writeHead(status, { ...securityHeaders, 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', ...(origin ? { 'access-control-allow-origin': origin, vary: 'origin' } : {}), ...extraHeaders });
+  response.writeHead(status, { ...securityHeaders, 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'x-bughunt-version': appVersion, ...(origin ? { 'access-control-allow-origin': origin, vary: 'origin' } : {}), ...extraHeaders });
   response.end(JSON.stringify(payload));
 }
 
@@ -72,7 +73,7 @@ function refreshQueuePositions() {
     queuePosition: index + 1,
     queuedScans: scanQueue.length,
     activeScans,
-    maxConcurrentScans: maxConcurrent,
+    maxConcurrentScans,
     currentUrl: ''
   }));
 }
@@ -86,12 +87,12 @@ async function processScanJob(job) {
     if (scanContext) await startScan(scanId);
     updateScanProgress(scanId, {
       phase: 'starting', percent: 2, queuePosition: 0, queuedScans: scanQueue.length,
-      activeScans, maxConcurrentScans: maxConcurrent, elapsedMs: 0, currentUrl: target.href
+      activeScans, maxConcurrentScans, elapsedMs: 0, currentUrl: target.href
     });
     let watchdog;
     const scanTask = scanWebsite(target.href, {
       maxPages, timeout, scanId, environment, concurrency: pageConcurrency,
-      onProgress: (state) => updateScanProgress(scanId, { ...state, activeScans, queuedScans: scanQueue.length, maxConcurrentScans: maxConcurrent })
+      onProgress: (state) => updateScanProgress(scanId, { ...state, activeScans, queuedScans: scanQueue.length, maxConcurrentScans })
     });
     scanTask.catch(() => {});
     const watchdogTask = new Promise((_, reject) => {
@@ -140,7 +141,7 @@ async function processScanJob(job) {
 }
 
 function drainScanQueue() {
-  while (activeScans < maxConcurrent && scanQueue.length) {
+  while (activeScans < maxConcurrentScans && scanQueue.length) {
     const job = scanQueue.shift();
     refreshQueuePositions();
     void processScanJob(job);
@@ -225,7 +226,7 @@ const server = createServer(async (request, response) => {
     response.writeHead(204, { ...securityHeaders, 'access-control-allow-origin': origin, 'access-control-allow-methods': 'POST, OPTIONS', 'access-control-allow-headers': 'content-type, authorization', vary: 'origin' });
     return response.end();
   }
-  if (request.method === 'GET' && requestUrl.pathname === '/health') return sendJson(response, 200, { status: 'ok', activeScans, queuedScans: scanQueue.length, maxConcurrentScans: maxConcurrent, pageConcurrency, scanTimeoutMs, browser: browserStatus(), database: databaseStatus() });
+  if (request.method === 'GET' && requestUrl.pathname === '/health') return sendJson(response, 200, { status: 'ok', version: appVersion, activeScans, queuedScans: scanQueue.length, maxConcurrentScans, pageConcurrency, scanTimeoutMs, browser: browserStatus(), database: databaseStatus() });
 
   if (request.method === 'GET' && requestUrl.pathname === '/api/auth/session') {
     if (!originAllowed) return sendJson(response, 403, { error: 'Origin is not allowed.' });
@@ -417,7 +418,7 @@ const server = createServer(async (request, response) => {
         browser: 'Chromium via Playwright 1.63.0',
         viewport: { width: 390, height: 844, deviceScaleFactor: 2, mobile: true },
         pageConcurrency,
-        maxConcurrentScans: maxConcurrent,
+        maxConcurrentScans,
         node: process.version,
         platform: process.platform
       };
@@ -425,17 +426,17 @@ const server = createServer(async (request, response) => {
         console.error('Could not queue scan in PostgreSQL:', error.message);
         return null;
       });
-      const queuePosition = scanQueue.length + (activeScans >= maxConcurrent ? 1 : 0) + 1;
+      const queuePosition = scanQueue.length + (activeScans >= maxConcurrentScans ? 1 : 0) + 1;
       updateScanProgress(scanId, {
         phase: 'queued', percent: 1, targetHost: target.hostname, queuePosition, queuedScans: scanQueue.length + 1,
-        activeScans, maxConcurrentScans: maxConcurrent, pagesScanned: 0, discoveredPages: 0, checksRun: 0, issuesFound: 0
+        activeScans, maxConcurrentScans, pagesScanned: 0, discoveredPages: 0, checksRun: 0, issuesFound: 0
       });
       scanQueue.push({ scanId, target, environment, scanContext, userId: actor.userId });
       refreshQueuePositions();
       queueMicrotask(drainScanQueue);
       return sendJson(response, 202, {
         scanId, status: 'queued', queuePosition: scanProgress.get(scanId)?.queuePosition || 1,
-        activeScans, queuedScans: scanQueue.length, maxConcurrentScans: maxConcurrent
+        activeScans, queuedScans: scanQueue.length, maxConcurrentScans
       }, origin, { 'set-cookie': actor.cookies });
     } catch (error) {
       const safeMessage = error instanceof Error ? error.message : 'The scan could not be queued.';

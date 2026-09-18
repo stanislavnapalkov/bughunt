@@ -26,6 +26,37 @@
   let accountDeletionConfigured = false;
   let currentUser = null;
   let activeShareToken = '';
+  let activeScan = null;
+
+
+  function scanIsRunning() {
+    return Boolean(activeScan?.running);
+  }
+
+  function syncScanButtons() {
+    $$('[data-scroll-scan]').forEach((button) => {
+      button.textContent = scanIsRunning() ? 'Running' : 'Run a scan';
+      button.classList.toggle('is-running', scanIsRunning());
+      button.setAttribute('aria-label', scanIsRunning() ? 'Show running scan progress' : 'Run a scan');
+    });
+    const submit = form?.querySelector('button[type="submit"]');
+    if (submit) {
+      submit.innerHTML = scanIsRunning() ? 'Running <span aria-hidden="true">↗</span>' : 'Hunt bugs <span aria-hidden="true">→</span>';
+      submit.setAttribute('aria-label', scanIsRunning() ? 'Show running scan progress' : 'Hunt bugs');
+    }
+  }
+
+  function showActiveScan() {
+    if (!scanIsRunning()) {
+      form.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      setTimeout(() => input.focus(), 450);
+      return;
+    }
+    empty.hidden = true;
+    progress.hidden = false;
+    if (activeScan.lastState) applyProgress(activeScan.lastState);
+    progress.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }
 
   function safeUrl(value) {
     try {
@@ -433,9 +464,9 @@
     breakdown.replaceChildren();
     data.signals.forEach((signal) => addSignal(breakdown, signal));
     renderCoverage(data);
-    progress.hidden = true;
+    progress.hidden = !scanIsRunning();
     report.hidden = false;
-    report.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    if (!scanIsRunning()) report.scrollIntoView({ behavior: 'smooth', block: 'start' });
   }
 
   function formatDuration(ms) {
@@ -451,6 +482,7 @@
   }
 
   function applyProgress(state = {}) {
+    if (scanIsRunning()) activeScan.lastState = { ...state };
     const percent = Math.max(0, Math.min(100, Number(state.percent) || 0));
     $('#scanPercent').textContent = `${percent}%`;
     $('#scanBar').style.width = `${percent}%`;
@@ -497,6 +529,7 @@
     progress.hidden = false;
     $('#scanHost').textContent = url.hostname;
     progressStartedAt = Date.now();
+    syncScanButtons();
     applyProgress({ phase: 'queued', percent: 1, pagesScanned: 0, discoveredPages: 0, checksRun: 0, issuesFound: 0, elapsedMs: 0, estimatedRemainingMs: null });
     $('#scanCurrent').textContent = 'Preparing isolated Chromium session…';
     progressTimer = setInterval(() => {
@@ -535,9 +568,10 @@
 
   async function runScan(url) {
     activeShareToken = '';
-    beginProgress(url);
     const scanId = crypto.randomUUID();
     const controller = new AbortController();
+    activeScan = { id: scanId, url: url.href, running: true, controller, lastState: null };
+    beginProgress(url);
     const timeout = setTimeout(() => controller.abort(), 30 * 60_000);
     progressPollTimer = setInterval(() => pollScanProgress(scanId), 700);
     setTimeout(() => pollScanProgress(scanId), 150);
@@ -555,12 +589,14 @@
       const payload = await waitForScanResult(scanId, controller.signal);
       clearInterval(progressPollTimer);
       applyProgress({ phase: 'complete', percent: 100, pagesScanned: payload.pagesScanned, discoveredPages: payload.discoveredPages, checksRun: payload.checksRun, issuesFound: payload.issues?.length || 0, elapsedMs: payload.durationMs, estimatedRemainingMs: 0 });
+      if (activeScan?.id === scanId) { activeScan.running = false; syncScanButtons(); }
       renderReport(payload);
       loadHistory();
       message.textContent = 'Live scan complete. Results are automated and should be human-verified.';
       message.classList.remove('error');
     } catch (error) {
       clearInterval(progressPollTimer);
+      if (activeScan?.id === scanId) { activeScan.running = false; syncScanButtons(); }
       progress.hidden = true;
       empty.hidden = false;
       message.textContent = error.name === 'AbortError' ? 'The scan exceeded 30 minutes. The crawler stopped waiting for the browser response.' : error.message;
@@ -575,6 +611,12 @@
 
   form.addEventListener('submit', (event) => {
     event.preventDefault();
+    if (scanIsRunning()) {
+      message.textContent = 'A scan is already running. Showing its live progress.';
+      message.classList.remove('error');
+      showActiveScan();
+      return;
+    }
     const url = safeUrl(input.value);
     if (!url) {
       message.textContent = 'Enter a valid public website, for example https://example.com';
@@ -588,6 +630,12 @@
   });
 
   $('#newScan').addEventListener('click', () => {
+    if (scanIsRunning()) {
+      message.textContent = 'A scan is already running. Showing its live progress.';
+      message.classList.remove('error');
+      showActiveScan();
+      return;
+    }
     report.hidden = true;
     empty.hidden = false;
     input.value = '';
@@ -627,9 +675,9 @@
     showToast('ACME wins by 4 points');
   });
   $$('[data-scroll-scan]').forEach((button) => button.addEventListener('click', () => {
-    form.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    setTimeout(() => input.focus(), 450);
+    showActiveScan();
   }));
+  syncScanButtons();
   $('#year').textContent = new Date().getFullYear();
 
   function renderHistory(scans) {
@@ -679,9 +727,9 @@
   async function loadSavedReport(sharedId, shareToken = '') {
     activeShareToken = shareToken;
     empty.hidden = true;
-    progress.hidden = false;
-    $('#scanHost').textContent = 'saved report';
-    $('#scanPercent').textContent = '…';
+    if (!scanIsRunning()) progress.hidden = true;
+    message.textContent = scanIsRunning() ? 'Loading saved report while the current scan continues…' : 'Loading saved report…';
+    message.classList.remove('error');
     try {
       const share = shareToken ? `?share=${encodeURIComponent(shareToken)}` : '';
       const response = await fetch(`/api/reports/${encodeURIComponent(sharedId)}${share}`, { headers: { accept: 'application/json' } });
@@ -690,8 +738,7 @@
       renderReport(payload);
       message.textContent = 'Saved report loaded from PostgreSQL.';
     } catch (error) {
-      progress.hidden = true;
-      empty.hidden = false;
+      if (!scanIsRunning()) { progress.hidden = true; empty.hidden = false; }
       message.textContent = error.message;
       message.classList.add('error');
     }

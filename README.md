@@ -151,3 +151,20 @@ A scan-level watchdog releases a stuck worker after 25 minutes by default. Page-
 ## v0.7.5 hotfix
 
 Fixed a runtime ReferenceError in the scan queue environment payload (`maxConcurrentScans is not defined`). The queue now serializes the configured `maxConcurrent` value correctly.
+
+
+## v0.7.6 deployment verification
+- Renamed the queue capacity constant to `maxConcurrentScans` everywhere to remove the previous naming mismatch completely.
+- `/health` now returns `version: 0.7.6`.
+- Every JSON response includes `X-BugHunt-Version: 0.7.6`.
+- The UI shows a small `Build v0.7.6` badge in the bottom-right corner so you can immediately verify that Render is serving the new frontend.
+
+
+## v0.7.7 active-scan UI persistence
+
+- A running scan now remains visible while the user opens a saved report from History.
+- The header scan button changes to `Running` and always returns to the live progress panel.
+- The main `Hunt bugs` button also becomes `Running` while a scan is active and restores the active progress instead of queueing a confusing second scan.
+- Opening a saved report no longer reuses or hides the active scan progress UI.
+- `Scan another site` redirects to the current live scan while one is still running.
+- Build marker and `/health` report version `0.7.7`.
