@@ -3,7 +3,7 @@ import { stat } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { extname, join, normalize } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { closeBrowser, scanWebsite } from './crawler.mjs';
+import { browserStatus, closeBrowser, scanWebsite } from './crawler.mjs';
 import { closeDatabase, completeScan, createReportShare, databaseStatus, failScan, getHistory, getReport, initDatabase, queueScan, revokeReportShare, startScan } from './database.mjs';
 import { accountDeletionStatus, authenticationStatus, clearAuthCookies, deleteAccount, importSession, requestPasswordRecovery, resolveActor, signIn, signOutCurrent, signOutEverywhere, signUp, updateRecoveredPassword } from './auth.mjs';
 import { resolveIdentity } from './identity.mjs';
@@ -14,17 +14,24 @@ const port = Number(process.env.PORT || 3000);
 const host = process.env.HOST || '0.0.0.0';
 const configuredMaxPages = Number(process.env.BUGHUNT_MAX_PAGES || 250);
 const maxPages = Number.isFinite(configuredMaxPages) && configuredMaxPages > 0 ? Math.min(Math.floor(configuredMaxPages), 1000) : 250;
-const maxConcurrent = Number(process.env.MAX_CONCURRENT_SCANS || 2);
+const configuredMaxConcurrent = Number(process.env.BUGHUNT_MAX_CONCURRENT_SCANS || process.env.MAX_CONCURRENT_SCANS || 1);
+const maxConcurrent = Number.isFinite(configuredMaxConcurrent) && configuredMaxConcurrent > 0 ? Math.min(Math.floor(configuredMaxConcurrent), 4) : 1;
+const configuredMaxQueue = Number(process.env.BUGHUNT_MAX_SCAN_QUEUE || 20);
+const maxScanQueue = Number.isFinite(configuredMaxQueue) && configuredMaxQueue > 0 ? Math.min(Math.floor(configuredMaxQueue), 100) : 20;
 const rateLimit = Number(process.env.RATE_LIMIT_PER_MINUTE || 8);
 const timeout = Number(process.env.NAVIGATION_TIMEOUT_MS || 25000);
-const configuredPageConcurrency = Number(process.env.BUGHUNT_PAGE_CONCURRENCY || 4);
-const pageConcurrency = Number.isFinite(configuredPageConcurrency) && configuredPageConcurrency > 0 ? Math.min(Math.floor(configuredPageConcurrency), 6) : 4;
+const configuredScanTimeout = Number(process.env.BUGHUNT_SCAN_TIMEOUT_MS || 25 * 60_000);
+const scanTimeoutMs = Number.isFinite(configuredScanTimeout) && configuredScanTimeout >= 60_000 ? Math.min(Math.floor(configuredScanTimeout), 60 * 60_000) : 25 * 60_000;
+const configuredPageConcurrency = Number(process.env.BUGHUNT_PAGE_CONCURRENCY || 2);
+const pageConcurrency = Number.isFinite(configuredPageConcurrency) && configuredPageConcurrency > 0 ? Math.min(Math.floor(configuredPageConcurrency), 6) : 2;
 const allowedOrigins = (process.env.ALLOWED_ORIGINS || '').split(',').map((value) => value.trim()).filter(Boolean);
 const apiToken = process.env.API_TOKEN || '';
 const appBaseUrl = (process.env.APP_BASE_URL || '').trim().replace(/\/$/, '');
 const requests = new Map();
 const authRequests = new Map();
 const scanProgress = new Map();
+const scanResults = new Map();
+const scanQueue = [];
 let activeScans = 0;
 
 const types = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon' };
@@ -51,8 +58,93 @@ function updateScanProgress(scanId, patch) {
 }
 
 function scheduleProgressCleanup(scanId) {
-  const timer = setTimeout(() => scanProgress.delete(scanId), 10 * 60_000);
+  const timer = setTimeout(() => {
+    scanProgress.delete(scanId);
+    scanResults.delete(scanId);
+  }, 10 * 60_000);
   timer.unref?.();
+}
+
+function refreshQueuePositions() {
+  scanQueue.forEach((job, index) => updateScanProgress(job.scanId, {
+    phase: 'queued',
+    percent: 1,
+    queuePosition: index + 1,
+    queuedScans: scanQueue.length,
+    activeScans,
+    maxConcurrentScans: maxConcurrent,
+    currentUrl: ''
+  }));
+}
+
+async function processScanJob(job) {
+  activeScans += 1;
+  refreshQueuePositions();
+  const { scanId, target, environment, scanContext, userId } = job;
+  const startedAt = Date.now();
+  try {
+    if (scanContext) await startScan(scanId);
+    updateScanProgress(scanId, {
+      phase: 'starting', percent: 2, queuePosition: 0, queuedScans: scanQueue.length,
+      activeScans, maxConcurrentScans: maxConcurrent, elapsedMs: 0, currentUrl: target.href
+    });
+    let watchdog;
+    const scanTask = scanWebsite(target.href, {
+      maxPages, timeout, scanId, environment, concurrency: pageConcurrency,
+      onProgress: (state) => updateScanProgress(scanId, { ...state, activeScans, queuedScans: scanQueue.length, maxConcurrentScans: maxConcurrent })
+    });
+    scanTask.catch(() => {});
+    const watchdogTask = new Promise((_, reject) => {
+      watchdog = setTimeout(() => reject(new Error(`Scan watchdog exceeded ${Math.round(scanTimeoutMs / 60000)} minutes`)), scanTimeoutMs);
+      watchdog.unref?.();
+    });
+    let report;
+    try {
+      report = await Promise.race([scanTask, watchdogTask]);
+    } finally {
+      clearTimeout(watchdog);
+    }
+    updateScanProgress(scanId, {
+      phase: 'saving', percent: 98, pagesScanned: report.pagesScanned, discoveredPages: report.discoveredPages,
+      checksRun: report.checksRun, issuesFound: report.issues.length, estimatedRemainingMs: null, currentUrl: ''
+    });
+    report.persisted = await completeScan(report, scanContext).catch((error) => {
+      console.error('Could not complete scan in PostgreSQL:', error.message);
+      failScan(scanId, scanContext, error.message).catch(() => {});
+      return false;
+    });
+    scanResults.set(scanId, { report, userId, completedAt: Date.now() });
+    updateScanProgress(scanId, {
+      phase: 'complete', percent: 100, pagesScanned: report.pagesScanned, discoveredPages: report.discoveredPages,
+      checksRun: report.checksRun, issuesFound: report.issues.length, elapsedMs: report.durationMs, estimatedRemainingMs: 0,
+      currentUrl: '', resultAvailable: true
+    });
+    scheduleProgressCleanup(scanId);
+  } catch (error) {
+    const safeMessage = error instanceof Error ? error.message : 'The scan failed.';
+    console.error(`Scan ${scanId} failed:`, safeMessage);
+    if (/watchdog|browser.*disconnect|target page.*closed|context.*closed/i.test(safeMessage)) {
+      await closeBrowser().catch(() => {});
+    }
+    updateScanProgress(scanId, {
+      phase: 'failed', percent: 100, error: safeMessage.slice(0, 300), estimatedRemainingMs: null,
+      elapsedMs: Date.now() - startedAt, currentUrl: ''
+    });
+    if (scanContext) await failScan(scanId, scanContext, safeMessage).catch(() => {});
+    scheduleProgressCleanup(scanId);
+  } finally {
+    activeScans = Math.max(0, activeScans - 1);
+    refreshQueuePositions();
+    queueMicrotask(drainScanQueue);
+  }
+}
+
+function drainScanQueue() {
+  while (activeScans < maxConcurrent && scanQueue.length) {
+    const job = scanQueue.shift();
+    refreshQueuePositions();
+    void processScanJob(job);
+  }
 }
 
 function clientIp(request) {
@@ -133,7 +225,7 @@ const server = createServer(async (request, response) => {
     response.writeHead(204, { ...securityHeaders, 'access-control-allow-origin': origin, 'access-control-allow-methods': 'POST, OPTIONS', 'access-control-allow-headers': 'content-type, authorization', vary: 'origin' });
     return response.end();
   }
-  if (request.method === 'GET' && requestUrl.pathname === '/health') return sendJson(response, 200, { status: 'ok', activeScans, database: databaseStatus() });
+  if (request.method === 'GET' && requestUrl.pathname === '/health') return sendJson(response, 200, { status: 'ok', activeScans, queuedScans: scanQueue.length, maxConcurrentScans: maxConcurrent, pageConcurrency, scanTimeoutMs, browser: browserStatus(), database: databaseStatus() });
 
   if (request.method === 'GET' && requestUrl.pathname === '/api/auth/session') {
     if (!originAllowed) return sendJson(response, 403, { error: 'Origin is not allowed.' });
@@ -255,6 +347,24 @@ const server = createServer(async (request, response) => {
     return sendJson(response, 200, state, origin);
   }
 
+  const scanResultMatch = requestUrl.pathname.match(/^\/api\/scan-result\/([0-9a-f-]{36})$/i);
+  if (request.method === 'GET' && scanResultMatch) {
+    if (!originAllowed) return sendJson(response, 403, { error: 'Origin is not allowed.' });
+    const stored = scanResults.get(scanResultMatch[1]);
+    if (!stored) {
+      const state = scanProgress.get(scanResultMatch[1]);
+      if (state?.phase === 'failed') return sendJson(response, 409, { error: state.error || 'The scan failed.' }, origin);
+      return sendJson(response, 404, { error: 'Scan result is not available yet.' }, origin);
+    }
+    try {
+      const actor = await resolveActor(request);
+      if (stored.userId && actor.userId !== stored.userId) return sendJson(response, 404, { error: 'Scan result not found.' }, origin, { 'set-cookie': actor.cookies });
+      return sendJson(response, 200, stored.report, origin, { 'set-cookie': actor.cookies });
+    } catch {
+      return sendJson(response, 503, { error: 'Scan result is temporarily unavailable.' }, origin);
+    }
+  }
+
   const reportMatch = requestUrl.pathname.match(/^\/api\/reports\/([0-9a-f-]{36})$/i);
   if (request.method === 'GET' && reportMatch) {
     if (!originAllowed) return sendJson(response, 403, { error: 'Origin is not allowed.' });
@@ -291,9 +401,8 @@ const server = createServer(async (request, response) => {
     if (!sameOriginJsonMutation(request, requestUrl, originAllowed)) return sendJson(response, 403, { error: 'Request is not allowed.' });
     if (apiToken && request.headers.authorization !== `Bearer ${apiToken}`) return sendJson(response, 401, { error: 'Authentication is required.' }, origin);
     if (rateLimited(clientIp(request))) return sendJson(response, 429, { error: 'Too many scans. Try again in a minute.' }, origin);
-    if (activeScans >= maxConcurrent) return sendJson(response, 503, { error: 'All browser workers are busy. Try again shortly.' }, origin);
+    if (scanQueue.length >= maxScanQueue) return sendJson(response, 503, { error: 'The scan queue is full. Try again shortly.' }, origin);
     let scanId = null;
-    let scanContext = null;
     let actor = null;
     try {
       const body = await readJson(request);
@@ -302,44 +411,40 @@ const server = createServer(async (request, response) => {
       actor = await resolveActor(request);
       const requestedScanId = typeof body.scanId === 'string' && /^[0-9a-f-]{36}$/i.test(body.scanId) ? body.scanId : '';
       scanId = requestedScanId || crypto.randomUUID();
-      if (scanProgress.has(scanId)) return sendJson(response, 409, { error: 'That scan is already running.' }, origin);
-      updateScanProgress(scanId, { phase: 'queued', percent: 1, targetHost: target.hostname });
+      if (scanProgress.has(scanId) || scanQueue.some((job) => job.scanId === scanId)) return sendJson(response, 409, { error: 'That scan is already running.' }, origin, { 'set-cookie': actor.cookies });
       const environment = {
-        crawlerVersion: '0.7.3',
+        crawlerVersion: '0.7.4',
         browser: 'Chromium via Playwright 1.63.0',
         viewport: { width: 390, height: 844, deviceScaleFactor: 2, mobile: true },
         pageConcurrency,
+        maxConcurrentScans,
         node: process.version,
         platform: process.platform
       };
-      scanContext = await queueScan({ scanId, userId: actor.userId, sourceUrl: target.href, environment }).catch((error) => {
+      const scanContext = await queueScan({ scanId, userId: actor.userId, sourceUrl: target.href, environment }).catch((error) => {
         console.error('Could not queue scan in PostgreSQL:', error.message);
         return null;
       });
-      if (scanContext) await startScan(scanId);
-      activeScans += 1;
-      const report = await scanWebsite(target.href, {
-        maxPages, timeout, scanId, environment, concurrency: pageConcurrency,
-        onProgress: (state) => updateScanProgress(scanId, state)
+      const queuePosition = scanQueue.length + (activeScans >= maxConcurrent ? 1 : 0) + 1;
+      updateScanProgress(scanId, {
+        phase: 'queued', percent: 1, targetHost: target.hostname, queuePosition, queuedScans: scanQueue.length + 1,
+        activeScans, maxConcurrentScans: maxConcurrent, pagesScanned: 0, discoveredPages: 0, checksRun: 0, issuesFound: 0
       });
-      updateScanProgress(scanId, { phase: 'saving', percent: 98, pagesScanned: report.pagesScanned, discoveredPages: report.discoveredPages, checksRun: report.checksRun, issuesFound: report.issues.length, estimatedRemainingMs: null, currentUrl: '' });
-      report.persisted = await completeScan(report, scanContext).catch((error) => {
-        console.error('Could not complete scan in PostgreSQL:', error.message);
-        failScan(scanId, scanContext, error.message).catch(() => {});
-        return false;
-      });
-      updateScanProgress(scanId, { phase: 'complete', percent: 100, pagesScanned: report.pagesScanned, discoveredPages: report.discoveredPages, checksRun: report.checksRun, issuesFound: report.issues.length, elapsedMs: report.durationMs, estimatedRemainingMs: 0, currentUrl: '' });
-      scheduleProgressCleanup(scanId);
-      return sendJson(response, 200, report, origin, { 'set-cookie': actor.cookies });
+      scanQueue.push({ scanId, target, environment, scanContext, userId: actor.userId });
+      refreshQueuePositions();
+      queueMicrotask(drainScanQueue);
+      return sendJson(response, 202, {
+        scanId, status: 'queued', queuePosition: scanProgress.get(scanId)?.queuePosition || 1,
+        activeScans, queuedScans: scanQueue.length, maxConcurrentScans: maxConcurrent
+      }, origin, { 'set-cookie': actor.cookies });
     } catch (error) {
-      const safeMessage = error instanceof Error ? error.message : 'The scan failed.';
+      const safeMessage = error instanceof Error ? error.message : 'The scan could not be queued.';
       if (scanId) {
-        updateScanProgress(scanId, { phase: 'failed', error: safeMessage.slice(0, 300), estimatedRemainingMs: null });
+        updateScanProgress(scanId, { phase: 'failed', percent: 100, error: safeMessage.slice(0, 300), estimatedRemainingMs: null });
         scheduleProgressCleanup(scanId);
       }
-      if (scanId && scanContext) await failScan(scanId, scanContext, safeMessage).catch(() => {});
       return sendJson(response, 400, { error: safeMessage.slice(0, 300) }, origin, actor ? { 'set-cookie': actor.cookies } : {});
-    } finally { activeScans = Math.max(0, activeScans - 1); }
+    }
   }
 
   if ((request.method === 'GET' || request.method === 'HEAD') && await serveStatic(requestUrl.pathname, response)) return;

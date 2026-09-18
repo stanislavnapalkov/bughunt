@@ -3,11 +3,50 @@ import { assertPublicUrl } from './security.mjs';
 
 const severityWeight = { critical: 18, high: 10, medium: 5, low: 2 };
 const categories = ['PERFORMANCE', 'ACCESSIBILITY', 'MOBILE UX', 'SECURITY', 'RELIABILITY', 'SEO', 'FORMS', 'UX'];
-let browserPromise;
+let browserPromise = null;
+let currentBrowser = null;
+let browserGeneration = 0;
+let lastBrowserRestartAt = null;
 
-function getBrowser() {
-  browserPromise ||= chromium.launch({ headless: true, chromiumSandbox: false });
-  return browserPromise;
+async function launchBrowser() {
+  const browser = await chromium.launch({ headless: true, chromiumSandbox: false });
+  currentBrowser = browser;
+  browserGeneration += 1;
+  lastBrowserRestartAt = new Date().toISOString();
+  browser.on('disconnected', () => {
+    if (currentBrowser === browser) currentBrowser = null;
+    browserPromise = null;
+  });
+  return browser;
+}
+
+async function getBrowser() {
+  if (currentBrowser?.isConnected()) return currentBrowser;
+  if (!browserPromise) browserPromise = launchBrowser();
+  try {
+    const browser = await browserPromise;
+    if (!browser.isConnected()) throw new Error('Chromium browser process disconnected.');
+    return browser;
+  } catch (error) {
+    browserPromise = null;
+    currentBrowser = null;
+    throw error;
+  }
+}
+
+async function resetBrowser() {
+  const stale = currentBrowser;
+  currentBrowser = null;
+  browserPromise = null;
+  if (stale) await stale.close().catch(() => {});
+}
+
+export function browserStatus() {
+  return {
+    connected: Boolean(currentBrowser?.isConnected()),
+    generation: browserGeneration,
+    lastRestartAt: lastBrowserRestartAt
+  };
 }
 
 function issue(severity, category, title, detail, evidence, page, checkId) {
@@ -413,14 +452,24 @@ export async function scanWebsite(rawUrl, options = {}) {
   const emitProgress = (payload) => {
     try { onProgress({ elapsedMs: Date.now() - started, ...payload }); } catch {}
   };
-  const browser = await getBrowser();
-  const context = await browser.newContext({
+  let browser = await getBrowser();
+  let context;
+  const contextOptions = {
     viewport: { width: 390, height: 844 },
     deviceScaleFactor: 2,
     isMobile: true,
     hasTouch: true,
-    userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1 BugHunt/0.7.3'
-  });
+    userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1 BugHunt/0.7.4'
+  };
+  try {
+    context = await browser.newContext(contextOptions);
+  } catch (error) {
+    // A Render instance may keep a stale Playwright browser handle after Chromium dies.
+    // Reset it once and retry with a fresh process instead of poisoning the worker pool.
+    await resetBrowser();
+    browser = await getBrowser();
+    context = await browser.newContext(contextOptions);
+  }
   const queue = [firstUrl];
   const queued = new Set([crawlKey(firstUrl)]);
   const visited = new Set();
@@ -548,6 +597,5 @@ export async function scanWebsite(rawUrl, options = {}) {
 }
 
 export async function closeBrowser() {
-  if (browserPromise) await (await browserPromise).close();
-  browserPromise = null;
+  await resetBrowser();
 }

@@ -119,7 +119,7 @@ BugHunt v0.7.1 scans the discoverable public same-origin site rather than stoppi
 BugHunt now ignores the legacy `MAX_PAGES` environment variable and uses `BUGHUNT_MAX_PAGES` instead. This prevents older Render deployments that still have `MAX_PAGES=3` from truncating scans at three pages. Default is 250 pages.
 
 
-## v0.7.3 — Real progress + controlled parallel crawling
+## v0.7.4 — Real progress + controlled parallel crawling
 
 - Replaces the fake client-side progress animation that stalled at 92% with server-reported scan progress.
 - Shows the current phase: discovery, page scanning, analysis, and report persistence.
@@ -130,3 +130,19 @@ BugHunt now ignores the legacy `MAX_PAGES` environment variable and uses `BUGHUN
 - Extends the browser-side overall timeout to 30 minutes for larger sites.
 
 The live page total can grow during crawling because BugHunt continues discovering internal links while it scans. ETA is therefore an estimate and is recalculated as new pages are found.
+
+
+## v0.7.4 worker queue
+
+BugHunt now queues scan requests instead of rejecting them when Chromium capacity is busy. The default server policy is one active site scan at a time with two page workers inside that scan. Queue state is visible through the real-time progress endpoint and `/health` reports active scans, queued scans, page concurrency, and Chromium connection status.
+
+Recommended Render environment values:
+
+```env
+BUGHUNT_MAX_CONCURRENT_SCANS=1
+BUGHUNT_PAGE_CONCURRENCY=2
+BUGHUNT_MAX_SCAN_QUEUE=20
+BUGHUNT_SCAN_TIMEOUT_MS=1500000
+```
+
+A scan-level watchdog releases a stuck worker after 25 minutes by default. Page-level timeouts remain independent. If Chromium disconnects, the shared browser handle is discarded so the next job launches a fresh browser process.

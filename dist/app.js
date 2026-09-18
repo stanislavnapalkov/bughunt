@@ -447,7 +447,7 @@
   }
 
   function progressStageLabel(phase) {
-    return ({ queued: 'Preparing', discovering: 'Discovering pages on', scanning: 'Scanning', analyzing: 'Analyzing', saving: 'Saving report for', complete: 'Completed', failed: 'Scan failed for' })[phase] || 'Inspecting';
+    return ({ queued: 'Queued', starting: 'Starting browser for', discovering: 'Discovering pages on', scanning: 'Scanning', analyzing: 'Analyzing', saving: 'Saving report for', complete: 'Completed', failed: 'Scan failed for' })[phase] || 'Inspecting';
   }
 
   function applyProgress(state = {}) {
@@ -462,7 +462,16 @@
     $('#scanIssues').textContent = String(Number(state.issuesFound) || 0);
     $('#scanElapsed').textContent = formatDuration(Number(state.elapsedMs) || (Date.now() - progressStartedAt));
     $('#scanEta').textContent = Number.isFinite(state.estimatedRemainingMs) ? (state.estimatedRemainingMs <= 0 ? '00:00' : `~${formatDuration(state.estimatedRemainingMs)}`) : 'calculating';
-    if (state.currentUrl) {
+    if (state.phase === 'queued') {
+      const position = Number(state.queuePosition) || 1;
+      const active = Number(state.activeScans) || 0;
+      const capacity = Number(state.maxConcurrentScans) || 1;
+      $('#scanCurrent').textContent = `Queued — position ${position}. ${active}/${capacity} scan worker${capacity === 1 ? '' : 's'} active.`;
+      $('#scanEta').textContent = 'waiting';
+    } else if (state.phase === 'starting') {
+      $('#scanCurrent').textContent = 'Worker acquired. Starting isolated Chromium session…';
+      $('#scanEta').textContent = 'calculating';
+    } else if (state.currentUrl) {
       try {
         const current = new URL(state.currentUrl);
         $('#scanCurrent').textContent = `Current: ${current.pathname}${current.search}`;
@@ -471,8 +480,9 @@
     else if (state.phase === 'saving') $('#scanCurrent').textContent = 'Persisting report and regression baseline…';
     else if (state.phase === 'complete') $('#scanCurrent').textContent = 'Scan complete.';
 
-    const phases = ['discovering', 'scanning', 'analyzing', 'saving'];
-    const currentIndex = state.phase === 'complete' ? phases.length : Math.max(0, phases.indexOf(state.phase));
+    const phases = ['queued', 'discovering', 'scanning', 'analyzing', 'saving'];
+    const normalizedPhase = state.phase === 'starting' ? 'discovering' : state.phase;
+    const currentIndex = state.phase === 'complete' ? phases.length : Math.max(0, phases.indexOf(normalizedPhase));
     $$('.scan-steps li').forEach((item, index) => {
       item.classList.toggle('done', index < currentIndex || state.phase === 'complete');
       item.classList.toggle('active', index === currentIndex && state.phase !== 'complete');
@@ -497,11 +507,30 @@
   async function pollScanProgress(scanId) {
     try {
       const response = await fetch(`/api/scan-progress/${encodeURIComponent(scanId)}`, { headers: { accept: 'application/json' }, cache: 'no-store' });
-      if (!response.ok) return;
+      if (!response.ok) return null;
       const state = await response.json();
       applyProgress(state);
       if (state.phase === 'complete' || state.phase === 'failed') clearInterval(progressPollTimer);
-    } catch {}
+      return state;
+    } catch { return null; }
+  }
+
+  async function waitForScanResult(scanId, signal) {
+    while (!signal.aborted) {
+      const state = await pollScanProgress(scanId);
+      if (state?.phase === 'failed') throw new Error(state.error || 'The scan failed.');
+      if (state?.phase === 'complete') {
+        const resultResponse = await fetch(`/api/scan-result/${encodeURIComponent(scanId)}`, { headers: { accept: 'application/json' }, cache: 'no-store', signal });
+        const result = await resultResponse.json().catch(() => ({}));
+        if (!resultResponse.ok) throw new Error(result.error || 'The finished scan result could not be loaded.');
+        return result;
+      }
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(resolve, 700);
+        signal.addEventListener('abort', () => { clearTimeout(timer); reject(new DOMException('Aborted', 'AbortError')); }, { once: true });
+      });
+    }
+    throw new DOMException('Aborted', 'AbortError');
   }
 
   async function runScan(url) {
@@ -519,8 +548,11 @@
         body: JSON.stringify({ url: url.href, scanId }),
         signal: controller.signal
       });
-      const payload = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(payload.error || 'The scan could not be completed.');
+      const queued = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(queued.error || 'The scan could not be queued.');
+      if (response.status !== 202) throw new Error('Unexpected scan queue response.');
+      applyProgress({ phase: 'queued', percent: 1, queuePosition: queued.queuePosition, activeScans: queued.activeScans, maxConcurrentScans: queued.maxConcurrentScans, pagesScanned: 0, discoveredPages: 0, checksRun: 0, issuesFound: 0, elapsedMs: 0, estimatedRemainingMs: null });
+      const payload = await waitForScanResult(scanId, controller.signal);
       clearInterval(progressPollTimer);
       applyProgress({ phase: 'complete', percent: 100, pagesScanned: payload.pagesScanned, discoveredPages: payload.discoveredPages, checksRun: payload.checksRun, issuesFound: payload.issues?.length || 0, elapsedMs: payload.durationMs, estimatedRemainingMs: 0 });
       renderReport(payload);
