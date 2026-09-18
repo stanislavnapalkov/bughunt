@@ -217,10 +217,15 @@ Fixed a runtime ReferenceError in the scan queue environment payload (`maxConcur
 - Product/cart discovery is semantic and URL-aware, with manual/not-applicable fallback when a site does not expose the required public controls.
 
 
-## v0.8.3 — graceful scan budgets
+## v0.8.4 — graceful scan budgets
 
 - Flow QA runs before the large site crawl, so Home → Search → Product → Cart evidence is not lost on large sites.
 - A scan now stops scheduling new pages before the hard worker timeout and saves the completed results instead of failing the whole scan.
 - Reports distinguish `time_budget` from the page safety limit.
 - `BUGHUNT_SCAN_TIME_BUDGET_MS` controls the graceful budget; the hard `BUGHUNT_SCAN_TIMEOUT_MS` remains a last-resort watchdog.
 - `/health` exposes both values.
+
+
+## v0.8.4 Adaptive Flow QA
+
+BugHunt now profiles the public product before selecting a specialized flow instead of assuming every site is e-commerce. Education sites use a safe `Home → Courses → Search/Filter → Course → Enroll entry` journey. E-commerce/marketplace sites continue to use `Home → Search → Product → Cart`. SaaS/content/generic sites retain navigation, search, and mobile checks without reporting a missing cart as a defect. The report records the detected site type and confidence.

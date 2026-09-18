@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { classifyUrlRole, isProtectedAction } from '../server/flow-engine.mjs';
+import { classifyUrlRole, isProtectedAction, detectSiteTypeFromSignals } from '../server/flow-engine.mjs';
 
 test('classifies common user-flow destinations without executing them', () => {
   assert.equal(classifyUrlRole('https://example.com/'), 'home');
@@ -27,4 +27,28 @@ test('allows isolated add-to-cart exploration but blocks purchase completion', (
   assert.equal(isProtectedAction('/cart'), false);
   assert.equal(isProtectedAction('Checkout'), true);
   assert.equal(isProtectedAction('Place order'), true);
+});
+
+
+test('detects education products without assuming a shopping cart', () => {
+  const profile = detectSiteTypeFromSignals({
+    title: 'StudioLearn',
+    body: 'Explore courses, instructors and lessons. Enroll for free and continue learning.',
+    controls: [
+      { text: 'Courses', href: 'https://www.studiolearn.net/courses' },
+      { text: 'Enroll for free', href: 'https://www.studiolearn.net/courses/example' }
+    ],
+    hostname: 'www.studiolearn.net'
+  });
+  assert.equal(profile.type, 'education');
+  assert.ok(['medium', 'high'].includes(profile.confidence));
+});
+
+test('detects commerce separately from education', () => {
+  const profile = detectSiteTypeFromSignals({
+    title: 'Example Shop',
+    body: 'Products Shopping cart Checkout',
+    controls: [{ text: 'Add to cart', href: 'https://shop.example/products/1' }]
+  });
+  assert.equal(profile.type, 'commerce');
 });

@@ -37,6 +37,178 @@ function safeText(value, limit = 500) {
 
 
 
+
+
+
+export function detectSiteTypeFromSignals({ title = '', body = '', controls = [], hostname = '' } = {}) {
+  const haystack = `${title}\n${body}\n${controls.map((item) => `${item.text || ''} ${item.href || ''}`).join('\n')}`.toLowerCase();
+  const scores = { education: 0, commerce: 0, saas: 0, marketplace: 0, content: 0 };
+  const hit = (type, pattern, points = 1) => { if (pattern.test(haystack)) scores[type] += points; };
+  hit('education', /\bcourses?\b|\blessons?\b|\benroll(?:ment)?\b|\binstructor\b|\bstudent\b|\blearning\b/, 4);
+  hit('education', /\/courses?(?:\/|$)|\/lessons?(?:\/|$)/, 4);
+  hit('commerce', /add to (?:cart|bag|basket)|shopping cart|\bcheckout\b|\bproducts?\b/, 4);
+  hit('commerce', /\/(?:products?|cart|basket|bag)(?:\/|$)/, 4);
+  hit('saas', /\bdashboard\b|\bworkspace\b|\bprojects?\b|\bpricing\b|start free trial|book a demo/, 3);
+  hit('marketplace', /\bsellers?\b|\bvendors?\b|\blistings?\b|\bmarketplace\b|\bproviders?\b/, 3);
+  hit('content', /\barticles?\b|\bblog\b|\bnews\b|\bstories\b|\bposts?\b/, 2);
+  if (/studiolearn/i.test(hostname)) scores.education += 1;
+  const ranked = Object.entries(scores).sort((a, b) => b[1] - a[1]);
+  const [type, score] = ranked[0];
+  const next = ranked[1]?.[1] || 0;
+  const confidence = score <= 0 ? 'low' : score >= 8 && score >= next + 3 ? 'high' : score >= 4 ? 'medium' : 'low';
+  return { type: score > 0 ? type : 'generic', confidence, scores };
+}
+
+async function detectSiteProfile(page, startUrl, timeout) {
+  const origin = new URL(startUrl).origin;
+  await page.goto(startUrl, { waitUntil: 'domcontentloaded', timeout }).catch(() => null);
+  await page.waitForLoadState('networkidle', { timeout: Math.min(4000, timeout) }).catch(() => {});
+  const raw = await page.evaluate(() => {
+    const clean = (value) => String(value || '').replace(/\s+/g, ' ').trim();
+    const body = clean(document.body?.innerText || '').slice(0, 24000);
+    const controls = [...document.querySelectorAll('a[href],button,[role="button"],input[type="submit"]')].map((el) => ({
+      text: clean(el.textContent || el.getAttribute('aria-label') || el.getAttribute('value') || '').slice(0, 160),
+      href: el.href || ''
+    }));
+    const paths = controls.map((item) => {
+      try { return new URL(item.href, location.href).pathname; } catch { return ''; }
+    });
+    return { title: document.title || '', body, controls, paths };
+  }).catch(() => ({ title: '', body: '', controls: [], paths: [] }));
+
+  const profile = detectSiteTypeFromSignals({ ...raw, hostname: new URL(startUrl).hostname });
+  return { ...profile, origin };
+}
+
+async function findFirstVisibleLink(page, origin, patterns) {
+  return page.locator('a[href]').evaluateAll((links, args) => {
+    const visible = (el) => Boolean(el.offsetWidth || el.offsetHeight || el.getClientRects().length);
+    const clean = (value) => String(value || '').replace(/\s+/g, ' ').trim();
+    for (const link of links) {
+      if (!visible(link)) continue;
+      try {
+        const url = new URL(link.href, location.href);
+        if (url.origin !== args.origin) continue;
+        const value = `${url.pathname} ${clean(link.textContent)} ${clean(link.getAttribute('aria-label'))}`;
+        if (args.patterns.some((source) => new RegExp(source, 'i').test(value))) {
+          return { url: url.href, label: clean(link.textContent || link.getAttribute('aria-label')) };
+        }
+      } catch {}
+    }
+    return null;
+  }, { origin, patterns: patterns.map((pattern) => pattern.source) }).catch(() => null);
+}
+
+async function runEducationJourney({ page, startUrl, timeout, signal, waitIfPaused, onProgress, recordCheck, issues, profile }) {
+  const flow = makeFlow('home-courses-search-course-enroll', 'Home → Courses → Search → Course → Enroll', 'Adaptive education flow. It discovers a course catalog, exercises public search/filtering, opens a course, and safely verifies the enrollment entry point. It never creates an account, submits credentials, or pays.');
+  flow.safety = 'public-education-read-only';
+  flow.siteType = 'education';
+  flow.detectionConfidence = profile?.confidence || 'low';
+  const origin = new URL(startUrl).origin;
+  const abort = () => { if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : new DOMException('Scan aborted.', 'AbortError'); };
+  const push = (step, checkId, severity = 'high') => {
+    addStep(flow, step);
+    if (checkId && ['passed','failed'].includes(step.status)) {
+      recordCheck(checkId, flow, step, step.status === 'passed', severity);
+      if (step.status === 'failed') issues.push({ severity, category: 'UX', title: `${flow.name}: ${step.name} failed`, detail: step.expected, evidence: step.actual, page: step.url || startUrl, checkId });
+    }
+  };
+
+  try {
+    abort(); await waitIfPaused();
+    onProgress({ phase: 'flows', percent: 96, currentUrl: startUrl, flow: flow.name, siteType: 'education' });
+    const home = await page.goto(startUrl, { waitUntil: 'domcontentloaded', timeout });
+    await page.waitForLoadState('networkidle', { timeout: Math.min(5000, timeout) }).catch(() => {});
+    const homeOk = Boolean(home) && home.status() < 400 && new URL(page.url()).origin === origin;
+    push({ name: 'Open Home', action: `Open ${startUrl}`, expected: 'The education site home page loads successfully.', actual: home ? `HTTP ${home.status()}; ${page.url()}` : 'No document response.', evidence: `Detected site type: education (${flow.detectionConfidence})`, status: homeOk ? 'passed' : 'failed', url: page.url() }, 'flow-education-home');
+    if (!homeOk) return flow;
+
+    let catalog = await findFirstVisibleLink(page, origin, [/\/courses?(?:\/|$)/i, /\bcourses?\b|\bcatalog\b|\bclasses\b/i]);
+    if (!catalog) {
+      const direct = new URL('/courses', origin).href;
+      const response = await page.goto(direct, { waitUntil: 'domcontentloaded', timeout }).catch(() => null);
+      if (response && response.status() < 400 && new URL(page.url()).origin === origin) catalog = { url: page.url(), label: 'Courses' };
+      else await page.goto(startUrl, { waitUntil: 'domcontentloaded', timeout }).catch(() => null);
+    }
+    if (!catalog) {
+      push({ name: 'Open Courses', action: 'Open the course catalog.', expected: 'A public course/catalog destination can be discovered.', actual: 'No public course catalog destination was detected.', evidence: '', status: 'manual', url: page.url() });
+      return flow;
+    }
+    const catalogResponse = page.url() === catalog.url ? null : await page.goto(catalog.url, { waitUntil: 'domcontentloaded', timeout });
+    await page.waitForLoadState('networkidle', { timeout: Math.min(5000, timeout) }).catch(() => {});
+    const catalogOk = new URL(page.url()).origin === origin && (!catalogResponse || catalogResponse.status() < 400);
+    push({ name: 'Open Courses', action: `Open “${safeText(catalog.label, 80) || 'Courses'}”.`, expected: 'The public course catalog loads on the same origin.', actual: `${catalogResponse ? `HTTP ${catalogResponse.status()}; ` : ''}${page.url()}`, evidence: `Role=${classifyUrlRole(page.url())}`, status: catalogOk ? 'passed' : 'failed', url: page.url() }, 'flow-education-catalog');
+    if (!catalogOk) return flow;
+
+    const initialCourse = await findFirstVisibleLink(page, origin, [/\/courses?\/[^/?#]+/i, /\bcourse\b/i]);
+    const querySeed = safeText(initialCourse?.label || '', 60);
+    const searchInput = page.locator('input[type="search"],input[name="q"],input[name*="search" i],input[placeholder*="search" i],input[placeholder*="course" i]').first();
+    if (await searchInput.isVisible().catch(() => false)) {
+      const beforeUrl = page.url();
+      const beforeLinks = await page.locator('a[href]').count().catch(() => 0);
+      const query = querySeed || 'test';
+      await searchInput.fill(query);
+      const formMeta = await searchInput.evaluate((input) => ({ hasForm: Boolean(input.form), method: (input.form?.method || '').toLowerCase(), action: input.form?.action || '' })).catch(() => ({ hasForm: false, method: '', action: '' }));
+      if (formMeta.hasForm && (!formMeta.method || formMeta.method === 'get')) {
+        await searchInput.press('Enter').catch(() => {});
+        await page.waitForLoadState('domcontentloaded', { timeout: Math.min(7000, timeout) }).catch(() => {});
+      } else {
+        await page.waitForTimeout(700); // support client-side catalog filtering such as StudioLearn.
+      }
+      const afterLinks = await page.locator('a[href]').count().catch(() => 0);
+      const body = safeText(await page.locator('body').innerText().catch(() => ''), 6000).toLowerCase();
+      const searchOk = new URL(page.url()).origin === origin && (page.url() !== beforeUrl || body.includes(query.toLowerCase()) || afterLinks !== beforeLinks || Boolean(await findFirstVisibleLink(page, origin, [/\/courses?\/[^/?#]+/i])));
+      push({ name: 'Search Courses', action: `Search/filter courses using “${query}”.`, expected: 'The catalog responds with matching results or a clear empty state without leaving the site.', actual: `${page.url() !== beforeUrl ? 'URL changed' : 'Client-side catalog state evaluated'}; links ${beforeLinks} → ${afterLinks}.`, evidence: formMeta.hasForm ? `form method=${formMeta.method || 'get'}` : 'client-side search/filter input', status: searchOk ? 'passed' : 'failed', url: page.url() }, 'flow-education-search');
+      if (!searchOk) return flow;
+    } else {
+      push({ name: 'Search Courses', action: 'Find and exercise course search/filtering.', expected: 'A search/filter control is available when the catalog provides one.', actual: 'No visible course search/filter input was detected.', evidence: '', status: 'not_applicable', url: page.url() });
+    }
+
+    let course = await findFirstVisibleLink(page, origin, [/\/courses?\/[^/?#]+/i, /\bcourse\b/i]);
+    if (!course && initialCourse) course = initialCourse;
+    if (!course) {
+      push({ name: 'Open Course', action: 'Open a course from the catalog.', expected: 'At least one same-origin course detail destination is discoverable.', actual: 'No course detail link was detected.', evidence: '', status: 'manual', url: page.url() });
+      return flow;
+    }
+    const courseResponse = await page.goto(course.url, { waitUntil: 'domcontentloaded', timeout });
+    await page.waitForLoadState('networkidle', { timeout: Math.min(5000, timeout) }).catch(() => {});
+    const enrollControl = page.getByRole('button', { name: /enroll|join course|start course|start learning/i }).or(page.getByRole('link', { name: /enroll|join course|start course|start learning/i })).first();
+    const enrollVisible = await enrollControl.isVisible().catch(() => false);
+    const courseOk = Boolean(courseResponse) && courseResponse.status() < 400 && new URL(page.url()).origin === origin;
+    push({ name: 'Open Course', action: `Open “${safeText(course.label, 80) || new URL(course.url).pathname}”.`, expected: 'The course detail page loads and exposes course information.', actual: courseResponse ? `HTTP ${courseResponse.status()}; ${page.url()}; enroll-control=${enrollVisible}` : 'No document response.', evidence: `Role=${classifyUrlRole(page.url())}`, status: courseOk ? 'passed' : 'failed', url: page.url() }, 'flow-education-course');
+    if (!courseOk) return flow;
+
+    if (!enrollVisible) {
+      push({ name: 'Verify Enrollment Entry', action: 'Locate a public Enroll/Start Course entry point.', expected: 'A visible enrollment/start control exists when enrollment is offered.', actual: 'No visible Enroll/Join/Start Course control was detected.', evidence: 'No state-changing action was attempted.', status: 'manual', url: page.url() });
+      return flow;
+    }
+
+    const label = safeText(await enrollControl.textContent().catch(() => '') || await enrollControl.getAttribute('aria-label').catch(() => ''), 100);
+    if (isProtectedAction(label) && !/enroll|join course|start course|start learning/i.test(label)) {
+      push({ name: 'Verify Enrollment Entry', action: `Inspect “${label}” without activating it.`, expected: 'Enrollment can be verified without payment, deletion, or messaging.', actual: 'The detected control is protected by safe-mode policy.', evidence: label, status: 'manual', url: page.url() });
+      return flow;
+    }
+    const beforeEnroll = page.url();
+    await enrollControl.click({ timeout: Math.min(5000, timeout) }).catch(() => null);
+    await page.waitForTimeout(600);
+    await page.waitForLoadState('domcontentloaded', { timeout: Math.min(5000, timeout) }).catch(() => {});
+    const authVisible = await page.locator('input[type="password"]:visible,input[type="email"]:visible').count().catch(() => 0);
+    const authText = /sign\s*in|log\s*in|sign\s*up|create account|register/i.test(safeText(await page.locator('body').innerText().catch(() => ''), 5000));
+    const enrolledText = /enrolled|continue learning|go to course|start learning|my courses/i.test(safeText(await page.locator('body').innerText().catch(() => ''), 5000));
+    const safeOutcome = new URL(page.url()).origin === origin && (page.url() !== beforeEnroll || authVisible > 0 || authText || enrolledText);
+    push({ name: 'Verify Enrollment Entry', action: `Activate “${label || 'Enroll'}” in a fresh unauthenticated scan context.`, expected: 'The site either opens authentication or advances to a non-payment enrollment state; no purchase is made.', actual: `URL ${beforeEnroll === page.url() ? 'unchanged' : 'changed'} to ${page.url()}; authPrompt=${Boolean(authVisible || authText)}; enrollmentState=${enrolledText}.`, evidence: 'No credentials, payment, messages, or destructive actions are submitted.', status: safeOutcome ? 'passed' : 'failed', url: page.url() }, 'flow-education-enroll');
+    return flow;
+  } catch (error) {
+    abort();
+    push({ name: 'Adaptive education flow', action: 'Continue the education journey.', expected: 'The safe journey completes without an automation/runtime failure.', actual: safeText(error.message), evidence: '', status: 'failed', url: page.url() || startUrl }, 'flow-education-runtime');
+    return flow;
+  } finally {
+    flow.reproductionSteps = flow.steps.map((step, index) => `${index + 1}. ${step.action || step.name}`).filter(Boolean);
+    flow.expectedResult = flow.steps.length ? flow.steps[flow.steps.length - 1].expected : '';
+    flow.actualResult = flow.steps.length ? flow.steps[flow.steps.length - 1].actual : '';
+  }
+}
+
 async function runCommerceJourney({ page, startUrl, timeout, signal, waitIfPaused, onProgress, recordCheck, issues }) {
   const flow = makeFlow('home-search-product-cart', 'Home → Search → Product → Cart', 'Runs a safe commerce-style journey in an isolated browser context. It may add an item to the temporary cart, but never enters checkout, pays, sends messages, or deletes data.');
   flow.safety = 'isolated-cart-mutation';
@@ -393,8 +565,35 @@ export async function runSafeFlows({ context, startUrl, timeout, signal, waitIfP
 
     await waitIfPaused();
     throwIfAborted();
-    const commerceFlow = await runCommerceJourney({ page, startUrl, timeout, signal, waitIfPaused, onProgress, recordCheck, issues });
-    flows.push(commerceFlow);
+    const siteProfile = await detectSiteProfile(page, startUrl, timeout);
+    const profileFlow = makeFlow('adaptive-site-profile', 'Adaptive flow profile', 'Detects the public product shape before selecting a safe end-to-end journey.');
+    profileFlow.siteType = siteProfile.type;
+    profileFlow.detectionConfidence = siteProfile.confidence;
+    addStep(profileFlow, {
+      name: 'Detect site type',
+      action: 'Inspect public navigation, content, and controls.',
+      expected: 'BugHunt selects the closest safe journey without assuming every site is e-commerce.',
+      actual: `Detected ${siteProfile.type} with ${siteProfile.confidence} confidence.`,
+      evidence: Object.entries(siteProfile.scores).map(([key,value]) => `${key}=${value}`).join(', '),
+      status: siteProfile.type === 'generic' ? 'manual' : 'passed', url: startUrl
+    });
+    flows.push(profileFlow);
+
+    if (siteProfile.type === 'education') {
+      const educationFlow = await runEducationJourney({ page, startUrl, timeout, signal, waitIfPaused, onProgress, recordCheck, issues, profile: siteProfile });
+      flows.push(educationFlow);
+    } else if (siteProfile.type === 'commerce' || siteProfile.type === 'marketplace') {
+      const commerceFlow = await runCommerceJourney({ page, startUrl, timeout, signal, waitIfPaused, onProgress, recordCheck, issues });
+      commerceFlow.siteType = siteProfile.type;
+      commerceFlow.detectionConfidence = siteProfile.confidence;
+      flows.push(commerceFlow);
+    } else {
+      const adaptive = makeFlow('adaptive-safe-journey', 'Adaptive safe journey', 'The site does not expose a confident education or commerce flow. BugHunt keeps navigation/search/mobile checks and avoids inventing a cart or enrollment failure.');
+      adaptive.siteType = siteProfile.type;
+      adaptive.detectionConfidence = siteProfile.confidence;
+      addStep(adaptive, { name: 'Select safe journey', action: 'Choose an interaction model from public evidence.', expected: 'Unsupported business actions are not treated as bugs.', actual: `No specialized mutation flow was executed for ${siteProfile.type}.`, evidence: 'Public navigation, search, and mobile flows remain covered.', status: 'not_applicable', url: startUrl });
+      flows.push(adaptive);
+    }
 
     await page.goto(startUrl, { waitUntil: 'domcontentloaded', timeout }).catch(() => null);
     const protectedActions = makeFlow('protected-actions', 'State-changing flows', 'Identifies sensitive actions but deliberately does not execute them in public read-only mode.');

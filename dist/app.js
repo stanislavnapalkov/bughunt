@@ -644,7 +644,8 @@
       const title = document.createElement('h4');
       title.textContent = flow.name || 'User flow';
       const description = document.createElement('p');
-      description.textContent = flow.summary || 'Automated user journey.';
+      const profile = flow.siteType ? ` · ${flow.siteType}${flow.detectionConfidence ? ` (${flow.detectionConfidence} confidence)` : ''}` : '';
+      description.textContent = `${flow.summary || 'Automated user journey.'}${profile}`;
       copy.append(title, description);
       const status = document.createElement('span');
       status.className = `flow-status ${flow.status || 'manual'}`;
