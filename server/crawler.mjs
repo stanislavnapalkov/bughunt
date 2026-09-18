@@ -472,7 +472,7 @@ export async function scanWebsite(rawUrl, options = {}) {
     deviceScaleFactor: 2,
     isMobile: true,
     hasTouch: true,
-    userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1 BugHunt/0.7.9'
+    userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1 BugHunt/0.8.0'
   };
   try {
     context = await browser.newContext(contextOptions);
@@ -495,6 +495,34 @@ export async function scanWebsite(rawUrl, options = {}) {
   let checksRun = 0;
   let checksPassed = 0;
   let pagesCompleted = 0;
+  const buildReport = (partial = false) => {
+    const issues = deduplicate(allIssues);
+    const rawPenalty = issues.reduce((sum, item) => sum + severityWeight[item.severity], 0);
+    const normalizedPenalty = Math.min(100, Math.round(rawPenalty / Math.max(1, pagesCompleted)));
+    const score = Math.max(0, 100 - normalizedPenalty);
+    const counts = { critical: 0, major: 0, minor: 0, passed: checksPassed };
+    for (const item of issues) {
+      if (item.severity === 'critical') counts.critical += 1;
+      else if (item.severity === 'high' || item.severity === 'medium') counts.major += 1;
+      else counts.minor += 1;
+    }
+    return {
+      scanId: options.scanId || crypto.randomUUID(), target: firstUrl.href,
+      browser: `Chromium · mobile emulation · ${concurrency} workers`,
+      environment: options.environment || { browser: 'Chromium', viewport: { width: 390, height: 844 } },
+      startedAt: new Date(started).toISOString(), completedAt: partial ? null : new Date().toISOString(),
+      durationMs: activeElapsedMs(), pausedDurationMs: pause?.pausedDurationMs?.() || 0,
+      pagesScanned: pagesCompleted, discoveredPages: queued.size, pageLimit: maxPages,
+      crawlComplete: !partial && queue.length === 0, checksRun, checksPassed, score, counts,
+      signals: categories.map((category) => ({ key: category.toLowerCase().replaceAll(' ', '_'), label: category.replace(/\b\w/g, (char) => char.toUpperCase()), score: scoreFor(issues, category) })),
+      issues, testCatalog: buildTestCatalog(allChecks), pages: [...pageMetrics],
+      partial, persisted: partial ? false : undefined
+    };
+  };
+  const emitSnapshot = () => {
+    if (!pagesCompleted || typeof options.onSnapshot !== 'function') return;
+    try { options.onSnapshot(buildReport(true)); } catch {}
+  };
 
   emitProgress({ phase: 'discovering', percent: 3, pagesScanned: 0, discoveredPages: 1, checksRun: 0, issuesFound: 0, currentUrl: firstUrl.href });
   await waitIfPaused();
@@ -543,7 +571,6 @@ export async function scanWebsite(rawUrl, options = {}) {
       if (!batch.length) continue;
 
       const results = await Promise.all(batch.map(inspectOne));
-      await waitIfPaused();
       throwIfAborted();
       for (const entry of results) {
         throwIfAborted();
@@ -585,6 +612,7 @@ export async function scanWebsite(rawUrl, options = {}) {
           estimatedRemainingMs, concurrency
         });
       }
+      emitSnapshot();
     }
   } finally {
     signal?.removeEventListener('abort', closeOnAbort);
@@ -594,38 +622,7 @@ export async function scanWebsite(rawUrl, options = {}) {
   throwIfAborted();
   await waitIfPaused();
   emitProgress({ phase: 'analyzing', percent: 96, pagesScanned: pagesCompleted, discoveredPages: queued.size, pageLimit: maxPages, checksRun, issuesFound: allIssues.length, currentUrl: '' });
-  const issues = deduplicate(allIssues);
-  const rawPenalty = issues.reduce((sum, item) => sum + severityWeight[item.severity], 0);
-  const normalizedPenalty = Math.min(100, Math.round(rawPenalty / Math.max(1, visited.size)));
-  const score = Math.max(0, 100 - normalizedPenalty);
-  const counts = { critical: 0, major: 0, minor: 0, passed: checksPassed };
-  for (const item of issues) {
-    if (item.severity === 'critical') counts.critical += 1;
-    else if (item.severity === 'high' || item.severity === 'medium') counts.major += 1;
-    else counts.minor += 1;
-  }
-  return {
-    scanId: options.scanId || crypto.randomUUID(),
-    target: firstUrl.href,
-    browser: `Chromium · mobile emulation · ${concurrency} workers`,
-    environment: options.environment || { browser: 'Chromium', viewport: { width: 390, height: 844 } },
-    startedAt: new Date(started).toISOString(),
-    completedAt: new Date().toISOString(),
-    durationMs: activeElapsedMs(),
-    pausedDurationMs: pause?.pausedDurationMs?.() || 0,
-    pagesScanned: visited.size,
-    discoveredPages: queued.size,
-    pageLimit: maxPages,
-    crawlComplete: queue.length === 0,
-    checksRun,
-    checksPassed,
-    score,
-    counts,
-    signals: categories.map((category) => ({ key: category.toLowerCase().replaceAll(' ', '_'), label: category.replace(/\b\w/g, (char) => char.toUpperCase()), score: scoreFor(issues, category) })),
-    issues,
-    testCatalog: buildTestCatalog(allChecks),
-    pages: pageMetrics
-  };
+  return buildReport(false);
 }
 
 export async function closeBrowser() {

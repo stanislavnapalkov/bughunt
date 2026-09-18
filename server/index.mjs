@@ -4,7 +4,7 @@ import { createServer } from 'node:http';
 import { extname, join, normalize } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { browserStatus, closeBrowser, scanWebsite } from './crawler.mjs';
-import { closeDatabase, completeScan, createReportShare, databaseStatus, failScan, getHistory, getReport, initDatabase, queueScan, revokeReportShare, startScan } from './database.mjs';
+import { claimScan, closeDatabase, completeScan, createReportShare, databaseStatus, deleteScan, failScan, getHistory, getRecoverableScans, getReport, heartbeatScan, initDatabase, queueScan, revokeReportShare } from './database.mjs';
 import { accountDeletionStatus, authenticationStatus, changePassword, clearAuthCookies, deleteAccount, importSession, requestPasswordRecovery, resolveActor, signIn, signOutCurrent, signOutEverywhere, signUp, updateRecoveredPassword } from './auth.mjs';
 import { resolveIdentity } from './identity.mjs';
 import { createPauseControl } from './pause-control.mjs';
@@ -28,14 +28,17 @@ const pageConcurrency = Number.isFinite(configuredPageConcurrency) && configured
 const allowedOrigins = (process.env.ALLOWED_ORIGINS || '').split(',').map((value) => value.trim()).filter(Boolean);
 const apiToken = process.env.API_TOKEN || '';
 const appBaseUrl = (process.env.APP_BASE_URL || '').trim().replace(/\/$/, '');
-const appVersion = '0.7.9';
+const appVersion = '0.8.0';
+const workerId = crypto.randomUUID();
 const requests = new Map();
 const authRequests = new Map();
 const scanProgress = new Map();
 const scanResults = new Map();
 const scanQueue = [];
 const scanJobs = new Map();
+const scanOwners = new Map();
 let activeScans = 0;
+let recoveryTimer = null;
 
 const types = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon' };
 const securityHeaders = {
@@ -65,6 +68,7 @@ function scheduleProgressCleanup(scanId) {
     scanProgress.delete(scanId);
     scanResults.delete(scanId);
     scanJobs.delete(scanId);
+    scanOwners.delete(scanId);
   }, 10 * 60_000);
   timer.unref?.();
 }
@@ -86,8 +90,14 @@ async function processScanJob(job) {
   refreshQueuePositions();
   const { scanId, target, environment, scanContext, userId, controller, pause } = job;
   const startedAt = Date.now();
+  let leaseHeartbeat = null;
   try {
-    if (scanContext) await startScan(scanId);
+    if (scanContext) {
+      const claimed = await claimScan(scanId, workerId);
+      if (!claimed) return;
+      leaseHeartbeat = setInterval(() => heartbeatScan(scanId, workerId).catch(() => {}), 30_000);
+      leaseHeartbeat.unref?.();
+    }
     updateScanProgress(scanId, {
       phase: 'starting', percent: 2, queuePosition: 0, queuedScans: scanQueue.length,
       activeScans, maxConcurrentScans, elapsedMs: 0, currentUrl: target.href
@@ -97,6 +107,7 @@ async function processScanJob(job) {
       maxPages, timeout, scanId, environment, concurrency: pageConcurrency,
       signal: controller.signal,
       pause,
+      onSnapshot: (snapshot) => { job.partialReport = snapshot; },
       onProgress: (state) => {
         job.lastProgress = state;
         if (!pause.paused) updateScanProgress(scanId, { ...state, activeScans, queuedScans: scanQueue.length, maxConcurrentScans });
@@ -149,11 +160,44 @@ async function processScanJob(job) {
     if (scanContext) await failScan(scanId, scanContext, safeMessage).catch(() => {});
     scheduleProgressCleanup(scanId);
   } finally {
+    clearInterval(leaseHeartbeat);
     scanJobs.delete(scanId);
     activeScans = Math.max(0, activeScans - 1);
     refreshQueuePositions();
     queueMicrotask(drainScanQueue);
   }
+}
+
+async function recoverPendingJobs() {
+  if (databaseStatus() !== 'connected') return 0;
+  const availableSlots = Math.max(0, maxScanQueue - scanJobs.size);
+  if (!availableSlots) return 0;
+  const pending = await getRecoverableScans(availableSlots);
+  let recovered = 0;
+  for (const stored of pending) {
+    if (scanJobs.has(stored.scanId)) continue;
+    try {
+      const target = await assertPublicUrl(stored.sourceUrl);
+      const job = {
+        ...stored, target, controller: new AbortController(), pause: createPauseControl(),
+        lastProgress: null, partialReport: null, recovered: true
+      };
+      scanJobs.set(job.scanId, job);
+      scanOwners.set(job.scanId, job.userId);
+      scanQueue.push(job);
+      updateScanProgress(job.scanId, {
+        phase: 'queued', percent: 1, targetHost: target.hostname, queuePosition: scanQueue.length,
+        queuedScans: scanQueue.length, activeScans, maxConcurrentScans, pagesScanned: 0,
+        discoveredPages: 0, checksRun: 0, issuesFound: 0, recovered: true
+      });
+      recovered += 1;
+    } catch (error) {
+      await failScan(stored.scanId, stored.scanContext, `Recovered job rejected: ${error.message}`).catch(() => {});
+    }
+  }
+  refreshQueuePositions();
+  queueMicrotask(drainScanQueue);
+  return recovered;
 }
 
 function drainScanQueue() {
@@ -244,7 +288,7 @@ const server = createServer(async (request, response) => {
     response.writeHead(204, { ...securityHeaders, 'access-control-allow-origin': origin, 'access-control-allow-methods': 'POST, OPTIONS', 'access-control-allow-headers': 'content-type, authorization', vary: 'origin' });
     return response.end();
   }
-  if (request.method === 'GET' && requestUrl.pathname === '/health') return sendJson(response, 200, { status: 'ok', version: appVersion, activeScans, queuedScans: scanQueue.length, maxConcurrentScans, pageConcurrency, scanTimeoutMs, browser: browserStatus(), database: databaseStatus() });
+  if (request.method === 'GET' && requestUrl.pathname === '/health') return sendJson(response, 200, { status: 'ok', version: appVersion, activeScans, queuedScans: scanQueue.length, maxConcurrentScans, pageConcurrency, scanTimeoutMs, queueBackend: databaseStatus() === 'connected' ? 'postgresql' : 'memory', browser: browserStatus(), database: databaseStatus() });
 
   if (request.method === 'GET' && requestUrl.pathname === '/api/auth/session') {
     if (!originAllowed) return sendJson(response, 403, { error: 'Origin is not allowed.' });
@@ -379,11 +423,66 @@ const server = createServer(async (request, response) => {
     }
   }
 
+  const historyDeleteMatch = requestUrl.pathname.match(/^\/api\/history\/([0-9a-f-]{36})$/i);
+  if (request.method === 'DELETE' && historyDeleteMatch) {
+    if (!sameOriginJsonMutation(request, requestUrl, originAllowed)) return sendJson(response, 403, { error: 'Request is not allowed.' });
+    if (databaseStatus() !== 'connected') return sendJson(response, 503, { error: 'History storage is unavailable.' }, origin);
+    try {
+      const actor = await resolveActor(request);
+      const scanId = historyDeleteMatch[1];
+      if (scanJobs.has(scanId)) return sendJson(response, 409, { error: 'Stop the active scan before deleting it.' }, origin, { 'set-cookie': actor.cookies });
+      const deleted = await deleteScan(scanId, actor.userId);
+      return deleted
+        ? sendJson(response, 200, { deleted: true }, origin, { 'set-cookie': actor.cookies })
+        : sendJson(response, 404, { error: 'Scan not found or cannot be deleted.' }, origin, { 'set-cookie': actor.cookies });
+    } catch {
+      return sendJson(response, 503, { error: 'The scan could not be deleted.' }, origin);
+    }
+  }
+
+  if (request.method === 'GET' && requestUrl.pathname === '/api/scans/active') {
+    if (!originAllowed) return sendJson(response, 403, { error: 'Origin is not allowed.' });
+    try {
+      const actor = await resolveActor(request);
+      const scans = [...scanJobs.values()]
+        .filter((job) => job.userId === actor.userId)
+        .map((job) => ({
+          scanId: job.scanId, url: job.target.href, paused: job.pause.paused,
+          state: scanProgress.get(job.scanId) || { phase: 'queued', percent: 1 }
+        }))
+        .sort((a, b) => Number(b.state.updatedAt || 0) - Number(a.state.updatedAt || 0));
+      return sendJson(response, 200, { scans }, origin, { 'set-cookie': actor.cookies });
+    } catch {
+      return sendJson(response, 503, { error: 'Active scans are temporarily unavailable.' }, origin);
+    }
+  }
+
   const progressMatch = requestUrl.pathname.match(/^\/api\/scan-progress\/([0-9a-f-]{36})$/i);
   if (request.method === 'GET' && progressMatch) {
-    const state = scanProgress.get(progressMatch[1]);
-    if (!state) return sendJson(response, 404, { error: 'Scan progress is not available.' }, origin);
-    return sendJson(response, 200, state, origin);
+    if (!originAllowed) return sendJson(response, 403, { error: 'Origin is not allowed.' });
+    try {
+      const actor = await resolveActor(request);
+      const state = scanProgress.get(progressMatch[1]);
+      if (!state || scanOwners.get(progressMatch[1]) !== actor.userId) return sendJson(response, 404, { error: 'Scan progress is not available.' }, origin, { 'set-cookie': actor.cookies });
+      return sendJson(response, 200, state, origin, { 'set-cookie': actor.cookies });
+    } catch {
+      return sendJson(response, 503, { error: 'Scan progress is temporarily unavailable.' }, origin);
+    }
+  }
+
+  const previewMatch = requestUrl.pathname.match(/^\/api\/scans\/([0-9a-f-]{36})\/preview$/i);
+  if (request.method === 'GET' && previewMatch) {
+    if (!originAllowed) return sendJson(response, 403, { error: 'Origin is not allowed.' });
+    try {
+      const actor = await resolveActor(request);
+      const job = scanJobs.get(previewMatch[1]);
+      if (!job || job.userId !== actor.userId) return sendJson(response, 404, { error: 'Paused scan not found.' }, origin, { 'set-cookie': actor.cookies });
+      if (!job.pause.paused) return sendJson(response, 409, { error: 'Pause the scan before opening interim results.' }, origin, { 'set-cookie': actor.cookies });
+      if (!job.partialReport) return sendJson(response, 409, { error: 'The first page is still finishing. Try again in a moment.' }, origin, { 'set-cookie': actor.cookies });
+      return sendJson(response, 200, job.partialReport, origin, { 'set-cookie': actor.cookies });
+    } catch {
+      return sendJson(response, 503, { error: 'Interim results are temporarily unavailable.' }, origin);
+    }
   }
 
   const cancelScanMatch = requestUrl.pathname.match(/^\/api\/scans\/([0-9a-f-]{36})$/i);
@@ -514,7 +613,7 @@ const server = createServer(async (request, response) => {
       scanId = requestedScanId || crypto.randomUUID();
       if (scanProgress.has(scanId) || scanQueue.some((job) => job.scanId === scanId)) return sendJson(response, 409, { error: 'That scan is already running.' }, origin, { 'set-cookie': actor.cookies });
       const environment = {
-        crawlerVersion: '0.7.9',
+        crawlerVersion: '0.8.0',
         browser: 'Chromium via Playwright 1.63.0',
         viewport: { width: 390, height: 844, deviceScaleFactor: 2, mobile: true },
         pageConcurrency,
@@ -522,17 +621,21 @@ const server = createServer(async (request, response) => {
         node: process.version,
         platform: process.platform
       };
-      const scanContext = await queueScan({ scanId, userId: actor.userId, sourceUrl: target.href, environment }).catch((error) => {
+      let scanContext = null;
+      try {
+        scanContext = await queueScan({ scanId, userId: actor.userId, sourceUrl: target.href, environment });
+      } catch (error) {
         console.error('Could not queue scan in PostgreSQL:', error.message);
-        return null;
-      });
+        if (databaseStatus() === 'connected') throw new Error('The durable scan queue is temporarily unavailable. Try again shortly.');
+      }
       const queuePosition = scanQueue.length + (activeScans >= maxConcurrentScans ? 1 : 0) + 1;
       updateScanProgress(scanId, {
         phase: 'queued', percent: 1, targetHost: target.hostname, queuePosition, queuedScans: scanQueue.length + 1,
         activeScans, maxConcurrentScans, pagesScanned: 0, discoveredPages: 0, checksRun: 0, issuesFound: 0
       });
-      const job = { scanId, target, environment, scanContext, userId: actor.userId, controller: new AbortController(), pause: createPauseControl(), lastProgress: null };
+      const job = { scanId, target, environment, scanContext, userId: actor.userId, controller: new AbortController(), pause: createPauseControl(), lastProgress: null, partialReport: null };
       scanJobs.set(scanId, job);
+      scanOwners.set(scanId, actor.userId);
       scanQueue.push(job);
       refreshQueuePositions();
       queueMicrotask(drainScanQueue);
@@ -555,13 +658,22 @@ const server = createServer(async (request, response) => {
 });
 
 await initDatabase()
-  .then((enabled) => console.log(enabled ? 'PostgreSQL report storage connected.' : 'PostgreSQL report storage disabled.'))
+  .then(async (enabled) => {
+    console.log(enabled ? 'PostgreSQL report storage connected.' : 'PostgreSQL report storage disabled.');
+    if (enabled) {
+      try { console.log(`Recovered ${await recoverPendingJobs()} queued scan job(s).`); }
+      catch (error) { console.error('Initial queue recovery failed:', error.message); }
+      recoveryTimer = setInterval(() => recoverPendingJobs().catch((error) => console.error('Queue recovery failed:', error.message)), 30_000);
+      recoveryTimer.unref?.();
+    }
+  })
   .catch((error) => console.error('PostgreSQL connection failed:', error.message));
 
 server.listen(port, host, () => console.log(`BugHunt listening on http://${host}:${port}`));
 
 async function shutdown() {
   server.close();
+  clearInterval(recoveryTimer);
   await closeBrowser().catch(() => {});
   await closeDatabase().catch(() => {});
   process.exit(0);

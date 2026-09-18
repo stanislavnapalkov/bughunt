@@ -95,6 +95,9 @@ const schema = [
   'ALTER TABLE scans ADD COLUMN IF NOT EXISTS share_token_hash TEXT',
   'ALTER TABLE scans ADD COLUMN IF NOT EXISTS sharing_enabled BOOLEAN NOT NULL DEFAULT FALSE',
   'ALTER TABLE scans ADD COLUMN IF NOT EXISTS shared_at TIMESTAMPTZ',
+  'ALTER TABLE scans ADD COLUMN IF NOT EXISTS job_attempts INTEGER NOT NULL DEFAULT 0',
+  'ALTER TABLE scans ADD COLUMN IF NOT EXISTS worker_id TEXT',
+  'ALTER TABLE scans ADD COLUMN IF NOT EXISTS lease_expires_at TIMESTAMPTZ',
   'ALTER TABLE users ENABLE ROW LEVEL SECURITY',
   'ALTER TABLE projects ENABLE ROW LEVEL SECURITY',
   'ALTER TABLE scans ENABLE ROW LEVEL SECURITY',
@@ -244,10 +247,46 @@ export async function queueScan({ scanId, userId, sourceUrl, environment }) {
   }
 }
 
-export async function startScan(scanId) {
+export async function claimScan(scanId, workerId) {
   if (!pool) return false;
-  await pool.query("UPDATE scans SET status = 'running', started_at = NOW() WHERE id = $1", [scanId]);
-  return true;
+  const result = await pool.query(
+    `UPDATE scans SET status = 'running', started_at = COALESCE(started_at, NOW()),
+       worker_id = $2, lease_expires_at = NOW() + INTERVAL '90 seconds', job_attempts = job_attempts + 1
+     WHERE id = $1 AND (status = 'queued' OR (status = 'running' AND (lease_expires_at IS NULL OR lease_expires_at < NOW())))
+     RETURNING id`,
+    [scanId, workerId]
+  );
+  return Boolean(result.rows[0]);
+}
+
+export async function heartbeatScan(scanId, workerId) {
+  if (!pool) return false;
+  const result = await pool.query(
+    `UPDATE scans SET lease_expires_at = NOW() + INTERVAL '90 seconds'
+     WHERE id = $1 AND worker_id = $2 AND status = 'running' RETURNING id`,
+    [scanId, workerId]
+  );
+  return Boolean(result.rows[0]);
+}
+
+export async function getRecoverableScans(limit = 100) {
+  if (!pool) return [];
+  await pool.query(
+    `UPDATE scans SET status = 'queued', worker_id = NULL, lease_expires_at = NULL
+     WHERE status = 'running' AND (lease_expires_at IS NULL OR lease_expires_at < NOW())`
+  );
+  const result = await pool.query(
+    `SELECT id, user_id, project_id, previous_scan_id, source_url, environment
+     FROM scans WHERE status = 'queued' ORDER BY queued_at ASC LIMIT $1`,
+    [Math.max(1, Math.min(Number(limit) || 100, 500))]
+  );
+  return result.rows.map((row) => ({
+    scanId: row.id,
+    userId: row.user_id,
+    sourceUrl: row.source_url,
+    environment: row.environment || {},
+    scanContext: { userId: row.user_id, projectId: row.project_id, previousScanId: row.previous_scan_id }
+  }));
 }
 
 export async function completeScan(report, context) {
@@ -278,7 +317,7 @@ export async function completeScan(report, context) {
     await client.query('BEGIN');
     await client.query(
       `UPDATE scans SET status = 'completed', score = $2, duration_ms = $3, pages_count = $4,
-       report = $5::jsonb, completed_at = NOW() WHERE id = $1`,
+       report = $5::jsonb, completed_at = NOW(), worker_id = NULL, lease_expires_at = NULL WHERE id = $1`,
       [report.scanId, report.score, report.durationMs, report.pagesScanned, JSON.stringify(report)]
     );
     const pageIds = new Map();
@@ -315,7 +354,7 @@ export async function completeScan(report, context) {
 
 export async function failScan(scanId, context, message) {
   if (!pool || !context) return false;
-  await pool.query("UPDATE scans SET status = 'failed', error_message = $2, completed_at = NOW() WHERE id = $1", [scanId, String(message).slice(0, 500)]);
+  await pool.query("UPDATE scans SET status = 'failed', error_message = $2, completed_at = NOW(), worker_id = NULL, lease_expires_at = NULL WHERE id = $1", [scanId, String(message).slice(0, 500)]);
   await pool.query(
     `INSERT INTO usage_events (user_id, project_id, scan_id, event_type, metadata)
      VALUES ($1, $2, $3, 'scan_failed', $4::jsonb)`,
@@ -421,6 +460,33 @@ export async function getHistory(userId, limit = 20) {
     createdAt: row.created_at,
     completedAt: row.completed_at
   }));
+}
+
+export async function deleteScan(scanId, userId) {
+  if (!pool) throw new Error('PostgreSQL is unavailable.');
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query('DELETE FROM usage_events WHERE scan_id = $1 AND user_id = $2', [scanId, userId]);
+    const result = await client.query(
+      `DELETE FROM scans WHERE id = $1 AND user_id = $2 AND status IN ('completed', 'failed') RETURNING project_id`,
+      [scanId, userId]
+    );
+    if (result.rows[0]) {
+      await client.query(
+        `DELETE FROM projects WHERE id = $1 AND user_id = $2
+         AND NOT EXISTS (SELECT 1 FROM scans WHERE project_id = $1)`,
+        [result.rows[0].project_id, userId]
+      );
+    }
+    await client.query('COMMIT');
+    return Boolean(result.rows[0]);
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw error;
+  } finally {
+    client.release();
+  }
 }
 
 export async function closeDatabase() {

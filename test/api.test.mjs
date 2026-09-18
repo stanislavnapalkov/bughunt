@@ -21,10 +21,11 @@ test('serves health and rejects private scan targets', async () => {
     assert.equal(health.status, 200);
     const healthPayload = await health.json();
     assert.equal(healthPayload.status, 'ok');
-    assert.equal(healthPayload.version, '0.7.9');
+    assert.equal(healthPayload.version, '0.8.0');
     assert.equal(healthPayload.activeScans, 0);
     assert.equal(healthPayload.queuedScans, 0);
     assert.equal(healthPayload.database, 'disabled');
+    assert.equal(healthPayload.queueBackend, 'memory');
     const session = await fetch(`http://127.0.0.1:${port}/api/auth/session`);
     assert.equal(session.status, 200);
     assert.deepEqual(await session.json(), { configured: false, accountDeletionConfigured: false, authenticated: false, user: null });
@@ -52,6 +53,17 @@ test('serves health and rejects private scan targets', async () => {
       method: 'PATCH', headers: { 'content-type': 'application/json', origin: 'https://attacker.example', 'sec-fetch-site': 'cross-site' }, body: JSON.stringify({ action: 'pause' })
     });
     assert.equal(crossSitePause.status, 403);
+    const activeScans = await fetch(`http://127.0.0.1:${port}/api/scans/active`);
+    assert.equal(activeScans.status, 200);
+    assert.deepEqual((await activeScans.json()).scans, []);
+    const unavailableDelete = await fetch(`http://127.0.0.1:${port}/api/history/123e4567-e89b-12d3-a456-426614174000`, {
+      method: 'DELETE', headers: { 'content-type': 'application/json' }, body: '{}'
+    });
+    assert.equal(unavailableDelete.status, 503);
+    const crossSiteDelete = await fetch(`http://127.0.0.1:${port}/api/history/123e4567-e89b-12d3-a456-426614174000`, {
+      method: 'DELETE', headers: { 'content-type': 'application/json', origin: 'https://attacker.example', 'sec-fetch-site': 'cross-site' }, body: '{}'
+    });
+    assert.equal(crossSiteDelete.status, 403);
     const history = await fetch(`http://127.0.0.1:${port}/api/history`);
     assert.equal(history.status, 503);
     assert.match(history.headers.get('set-cookie') || '', /^bughunt_session=/);

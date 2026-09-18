@@ -61,6 +61,12 @@
       pause.textContent = activeScan?.changingPause ? 'Updating…' : activeScan?.paused ? 'Resume scan' : 'Pause scan';
       pause.setAttribute('aria-pressed', activeScan?.paused ? 'true' : 'false');
     }
+    const interim = $('#viewInterimReport');
+    if (interim) {
+      interim.hidden = !scanIsRunning() || !activeScan?.paused;
+      interim.disabled = Boolean(activeScan?.loadingPreview || activeScan?.stopping);
+      interim.textContent = activeScan?.loadingPreview ? 'Loading…' : 'View interim report';
+    }
   }
 
   function showActiveScan() {
@@ -611,11 +617,16 @@
       const share = activeShareToken ? `&share=${encodeURIComponent(activeShareToken)}` : '';
       history.replaceState({}, '', `${location.pathname}?report=${encodeURIComponent(data.scanId)}${share}#scanner`);
     }
+    const interim = data.partial === true;
+    report.classList.toggle('is-interim', interim);
+    $('#reportEyebrowText').textContent = interim ? 'Interim report · scan paused' : 'Preview report';
+    $('#shareReport').disabled = interim;
+    $('#shareReport').title = interim ? 'Interim reports cannot be shared' : 'Copy shareable link';
     $('#reportDomain').textContent = new URL(data.target).hostname.replace(/^www\./, '');
     const regression = data.regression && !data.regression.baseline
       ? ` · score ${data.regression.scoreDelta >= 0 ? '+' : ''}${data.regression.scoreDelta} · ${data.regression.newIssues} new / ${data.regression.resolvedIssues} resolved`
       : '';
-    $('#reportMeta').textContent = `${data.pagesScanned} page${data.pagesScanned === 1 ? '' : 's'} · ${data.checksRun ?? '—'} checks · ${(data.durationMs / 1000).toFixed(1)}s · ${data.browser}${regression}`;
+    $('#reportMeta').textContent = `${interim ? 'Interim results — not saved · ' : ''}${data.pagesScanned} page${data.pagesScanned === 1 ? '' : 's'} · ${data.checksRun ?? '—'} checks · ${(data.durationMs / 1000).toFixed(1)}s · ${data.browser}${regression}`;
     $('#scoreValue').textContent = data.score;
     $('#scoreRing').style.setProperty('--score-angle', `${data.score}%`);
     $('#scoreRing').setAttribute('aria-label', `Quality score ${data.score} out of 100`);
@@ -760,6 +771,7 @@
     const scanId = crypto.randomUUID();
     const controller = new AbortController();
     activeScan = { id: scanId, url: url.href, running: true, stopping: false, cancelled: false, paused: false, changingPause: false, pauseStartedAt: 0, totalPausedMs: 0, controller, lastState: null };
+    try { localStorage.setItem('bughuntActiveScan', JSON.stringify({ id: scanId, url: url.href })); } catch {}
     beginProgress(url);
     const timeout = setInterval(() => {
       const livePause = activeScan?.paused && activeScan.pauseStartedAt ? Date.now() - activeScan.pauseStartedAt : 0;
@@ -782,6 +794,7 @@
       clearInterval(progressPollTimer);
       applyProgress({ phase: 'complete', percent: 100, pagesScanned: payload.pagesScanned, discoveredPages: payload.discoveredPages, checksRun: payload.checksRun, issuesFound: payload.issues?.length || 0, elapsedMs: payload.durationMs, estimatedRemainingMs: 0 });
       if (activeScan?.id === scanId) { activeScan.running = false; syncScanButtons(); }
+      try { localStorage.removeItem('bughuntActiveScan'); } catch {}
       renderReport(payload);
       loadHistory();
       message.textContent = 'Live scan complete. Results are automated and should be human-verified.';
@@ -797,6 +810,7 @@
         }).catch(() => {});
       }
       if (activeScan?.id === scanId) { activeScan.running = false; syncScanButtons(); }
+      try { localStorage.removeItem('bughuntActiveScan'); } catch {}
       if (cancelled) {
         progress.hidden = false;
         empty.hidden = true;
@@ -814,6 +828,56 @@
       clearInterval(progressTimer);
       clearInterval(progressPollTimer);
       clearInterval(timeout);
+    }
+  }
+
+  async function restoreActiveScan() {
+    try {
+      const response = await fetch('/api/scans/active', { headers: { accept: 'application/json' }, cache: 'no-store' });
+      if (!response.ok) return false;
+      const payload = await response.json().catch(() => ({}));
+      const restored = Array.isArray(payload.scans) ? payload.scans[0] : null;
+      if (!restored?.scanId || !restored?.url) return false;
+      const url = new URL(restored.url);
+      const controller = new AbortController();
+      const state = restored.state || { phase: 'queued', percent: 1 };
+      activeScan = {
+        id: restored.scanId, url: restored.url, running: true, stopping: false, cancelled: false,
+        paused: Boolean(restored.paused || state.phase === 'paused'), changingPause: false,
+        pauseStartedAt: restored.paused || state.phase === 'paused' ? Date.now() : 0,
+        totalPausedMs: 0, controller, lastState: state, restored: true
+      };
+      beginProgress(url);
+      progressStartedAt = Date.now() - (Number(state.elapsedMs) || 0);
+      applyProgress(state);
+      progressPollTimer = setInterval(() => pollScanProgress(restored.scanId), 700);
+      message.textContent = activeScan.paused ? 'Paused scan restored after refresh.' : 'Active scan restored after refresh.';
+      message.classList.remove('error');
+      void (async () => {
+        try {
+          const reportData = await waitForScanResult(restored.scanId, controller.signal);
+          clearInterval(progressPollTimer);
+          applyProgress({ phase: 'complete', percent: 100, pagesScanned: reportData.pagesScanned, discoveredPages: reportData.discoveredPages, checksRun: reportData.checksRun, issuesFound: reportData.issues?.length || 0, elapsedMs: reportData.durationMs, estimatedRemainingMs: 0 });
+          if (activeScan?.id === restored.scanId) { activeScan.running = false; syncScanButtons(); }
+          clearInterval(progressTimer);
+          try { localStorage.removeItem('bughuntActiveScan'); } catch {}
+          renderReport(reportData);
+          await loadHistory();
+          message.textContent = 'Restored scan complete.';
+        } catch (error) {
+          clearInterval(progressTimer);
+          clearInterval(progressPollTimer);
+          if (activeScan?.id === restored.scanId) { activeScan.running = false; syncScanButtons(); }
+          try { localStorage.removeItem('bughuntActiveScan'); } catch {}
+          if (error.name !== 'AbortError') {
+            message.textContent = error.message;
+            message.classList.add('error');
+          }
+        }
+      })();
+      return true;
+    } catch {
+      return false;
     }
   }
 
@@ -850,6 +914,32 @@
       showToast(error.message);
     } finally {
       scan.changingPause = false;
+      syncScanButtons();
+    }
+  });
+
+  $('#viewInterimReport').addEventListener('click', async () => {
+    if (!scanIsRunning() || !activeScan.paused || activeScan.loadingPreview) return;
+    const scan = activeScan;
+    scan.loadingPreview = true;
+    syncScanButtons();
+    try {
+      const response = await fetch(`/api/scans/${encodeURIComponent(scan.id)}/preview`, {
+        headers: { accept: 'application/json' }, cache: 'no-store'
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(payload.error || 'Interim report is not ready yet.');
+      activeShareToken = '';
+      renderReport(payload);
+      message.textContent = 'Interim results are visible below. Resume the scan to finish the report.';
+      message.classList.remove('error');
+      report.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    } catch (error) {
+      message.textContent = error.message;
+      message.classList.add('error');
+      showToast(error.message);
+    } finally {
+      scan.loadingPreview = false;
       syncScanButtons();
     }
   });
@@ -986,7 +1076,17 @@
       button.dataset.reportId = scan.id;
       button.textContent = scan.status === 'completed' ? 'View report' : scan.status;
       button.disabled = scan.status !== 'completed';
-      row.append(copy, score, delta, button);
+      const deleteButton = document.createElement('button');
+      deleteButton.className = 'button button-delete';
+      deleteButton.type = 'button';
+      deleteButton.dataset.deleteScanId = scan.id;
+      deleteButton.textContent = 'Delete';
+      deleteButton.disabled = !['completed', 'failed'].includes(scan.status);
+      deleteButton.setAttribute('aria-label', `Delete scan of ${scan.project.name}`);
+      const actions = document.createElement('div');
+      actions.className = 'history-actions';
+      actions.append(button, deleteButton);
+      row.append(copy, score, delta, actions);
       historyList.append(row);
     });
   }
@@ -1023,6 +1123,43 @@
   }
 
   historyList.addEventListener('click', (event) => {
+    const deleteButton = event.target.closest('[data-delete-scan-id]');
+    if (deleteButton) {
+      const scanId = deleteButton.dataset.deleteScanId;
+      if (!deleteButton.classList.contains('is-confirming')) {
+        deleteButton.classList.add('is-confirming');
+        deleteButton.textContent = 'Confirm delete';
+        deleteButton.setAttribute('aria-label', 'Confirm permanent deletion of this scan');
+        setTimeout(() => {
+          if (!deleteButton.isConnected) return;
+          deleteButton.classList.remove('is-confirming');
+          deleteButton.textContent = 'Delete';
+        }, 5000);
+        return;
+      }
+      deleteButton.disabled = true;
+      deleteButton.textContent = 'Deleting…';
+      fetch(`/api/history/${encodeURIComponent(scanId)}`, {
+        method: 'DELETE', headers: { 'content-type': 'application/json', accept: 'application/json' }, body: '{}'
+      }).then(async (response) => {
+        const payload = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(payload.error || 'The scan could not be deleted.');
+        if (latestReport?.scanId === scanId) {
+          latestReport = null;
+          report.hidden = true;
+          if (!scanIsRunning()) empty.hidden = false;
+          history.replaceState({}, '', `${location.pathname}#history`);
+        }
+        showToast('Scan deleted');
+        await loadHistory();
+      }).catch((error) => {
+        deleteButton.disabled = false;
+        deleteButton.classList.remove('is-confirming');
+        deleteButton.textContent = 'Delete';
+        showToast(error.message);
+      });
+      return;
+    }
     const button = event.target.closest('[data-report-id]');
     if (!button) return;
     history.replaceState({}, '', `${location.pathname}?report=${encodeURIComponent(button.dataset.reportId)}#scanner`);
@@ -1034,6 +1171,7 @@
   (async () => {
     const callback = await handleAuthCallback();
     await loadSession();
+    await restoreActiveScan();
     await loadHistory();
     if (callback.imported && callback.type === 'recovery') $('#resetDialog').showModal();
     else if (callback.imported) showToast('Email confirmed and account signed in');

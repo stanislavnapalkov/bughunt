@@ -185,3 +185,13 @@ Fixed a runtime ReferenceError in the scan queue environment payload (`maxConcur
 - Stop remains available while paused, and cancellation wakes paused work immediately.
 - The live progress UI exposes clear paused state, resume action, accessible pressed state, and frozen elapsed/ETA indicators.
 - Build marker, response header, crawler user agent, and `/health` report version `0.7.9`.
+
+## v0.8.0 — Durable queue recovery and resumable scan UX
+
+- Restores active scan progress, pause/resume controls, and polling after a browser refresh.
+- Paused scans expose an owner-only interim report built from completed page checks; interim data is clearly marked and cannot be shared as a finished report.
+- Adds two-step deletion of completed or failed scans from History. Deletion is ownership-checked on the server and cascades through stored pages, issues, and share credentials.
+- Uses PostgreSQL scan rows as durable jobs with atomic worker claims, expiring leases, heartbeats, attempt counters, and automatic recovery after Render restarts or worker loss.
+- Recovered jobs are revalidated against SSRF protections before Chromium starts.
+- Progress, interim report, pause, resume, cancellation, and deletion endpoints all enforce the scan owner on the server.
+- Build marker, response header, crawler user agent, and `/health` report version `0.8.0`.

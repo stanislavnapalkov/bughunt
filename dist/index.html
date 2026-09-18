@@ -80,6 +80,7 @@
         </div>
         <p class="scan-current" id="scanCurrent">Preparing isolated Chromium session…</p>
         <div class="scan-progress-actions">
+          <button class="button button-secondary" id="viewInterimReport" type="button" hidden>View interim report</button>
           <button class="button button-pause" id="pauseScan" type="button">Pause scan</button>
           <button class="button button-stop" id="stopScan" type="button">Stop scan</button>
         </div>
@@ -91,7 +92,7 @@
       <div class="report" id="report" hidden>
         <div class="report-head">
           <div>
-            <div class="eyebrow"><span></span> Preview report</div>
+            <div class="eyebrow"><span></span> <span id="reportEyebrowText">Preview report</span></div>
             <h2 id="reportDomain">yourwebsite.com</h2>
             <p id="reportMeta">Live browser scan with evidence collected by Playwright.</p>
           </div>
@@ -270,6 +271,6 @@
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
   <script src="./app.js" defer></script>
-<div id="buildBadge" class="build-badge" aria-label="BugHunt build version">Build v0.7.9</div>
+<div id="buildBadge" class="build-badge" aria-label="BugHunt build version">Build v0.8.0</div>
 </body>
 </html>
