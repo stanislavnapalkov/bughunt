@@ -443,10 +443,17 @@ function buildTestCatalog(checks) {
 export async function scanWebsite(rawUrl, options = {}) {
   const started = Date.now();
   const signal = options.signal;
+  const pause = options.pause;
   const throwIfAborted = () => {
     if (!signal?.aborted) return;
     throw signal.reason instanceof Error ? signal.reason : new DOMException('Scan aborted.', 'AbortError');
   };
+  const waitIfPaused = async () => {
+    throwIfAborted();
+    if (pause?.paused) await pause.wait(signal);
+    throwIfAborted();
+  };
+  const activeElapsedMs = () => Date.now() - started - (pause?.pausedDurationMs?.() || 0);
   throwIfAborted();
   const firstUrl = await assertPublicUrl(rawUrl);
   const requestedMaxPages = Number(options.maxPages);
@@ -456,7 +463,7 @@ export async function scanWebsite(rawUrl, options = {}) {
   const concurrency = Math.max(1, Math.min(Number.isFinite(requestedConcurrency) && requestedConcurrency > 0 ? Math.floor(requestedConcurrency) : 4, 6));
   const onProgress = typeof options.onProgress === 'function' ? options.onProgress : () => {};
   const emitProgress = (payload) => {
-    try { onProgress({ elapsedMs: Date.now() - started, ...payload }); } catch {}
+    try { onProgress({ elapsedMs: activeElapsedMs(), ...payload }); } catch {}
   };
   let browser = await getBrowser();
   let context;
@@ -465,7 +472,7 @@ export async function scanWebsite(rawUrl, options = {}) {
     deviceScaleFactor: 2,
     isMobile: true,
     hasTouch: true,
-    userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1 BugHunt/0.7.8'
+    userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1 BugHunt/0.7.9'
   };
   try {
     context = await browser.newContext(contextOptions);
@@ -490,6 +497,7 @@ export async function scanWebsite(rawUrl, options = {}) {
   let pagesCompleted = 0;
 
   emitProgress({ phase: 'discovering', percent: 3, pagesScanned: 0, discoveredPages: 1, checksRun: 0, issuesFound: 0, currentUrl: firstUrl.href });
+  await waitIfPaused();
   const sitemapUrls = await discoverSitemapUrls(context, firstUrl, maxPages);
   throwIfAborted();
   for (const candidate of sitemapUrls) {
@@ -499,6 +507,7 @@ export async function scanWebsite(rawUrl, options = {}) {
   emitProgress({ phase: 'scanning', percent: 8, pagesScanned: 0, discoveredPages: queued.size, checksRun: 0, issuesFound: 0, currentUrl: firstUrl.href });
 
   const inspectOne = async (current) => {
+    await waitIfPaused();
     throwIfAborted();
     const page = await context.newPage();
     let timer;
@@ -521,6 +530,7 @@ export async function scanWebsite(rawUrl, options = {}) {
 
   try {
     while (queue.length && visited.size < maxPages) {
+      await waitIfPaused();
       throwIfAborted();
       const batch = [];
       while (queue.length && batch.length < concurrency && visited.size < maxPages) {
@@ -533,6 +543,7 @@ export async function scanWebsite(rawUrl, options = {}) {
       if (!batch.length) continue;
 
       const results = await Promise.all(batch.map(inspectOne));
+      await waitIfPaused();
       throwIfAborted();
       for (const entry of results) {
         throwIfAborted();
@@ -565,7 +576,7 @@ export async function scanWebsite(rawUrl, options = {}) {
         const knownTotal = Math.min(maxPages, Math.max(pagesCompleted, queued.size));
         const progressRatio = knownTotal ? pagesCompleted / knownTotal : 0;
         const percent = Math.max(8, Math.min(94, Math.round(8 + progressRatio * 86)));
-        const elapsedMs = Date.now() - started;
+        const elapsedMs = activeElapsedMs();
         const avgPerPage = pagesCompleted ? elapsedMs / pagesCompleted : 0;
         const estimatedRemainingMs = avgPerPage ? Math.max(0, Math.round(avgPerPage * Math.max(0, knownTotal - pagesCompleted))) : null;
         emitProgress({
@@ -581,6 +592,7 @@ export async function scanWebsite(rawUrl, options = {}) {
   }
 
   throwIfAborted();
+  await waitIfPaused();
   emitProgress({ phase: 'analyzing', percent: 96, pagesScanned: pagesCompleted, discoveredPages: queued.size, pageLimit: maxPages, checksRun, issuesFound: allIssues.length, currentUrl: '' });
   const issues = deduplicate(allIssues);
   const rawPenalty = issues.reduce((sum, item) => sum + severityWeight[item.severity], 0);
@@ -599,7 +611,8 @@ export async function scanWebsite(rawUrl, options = {}) {
     environment: options.environment || { browser: 'Chromium', viewport: { width: 390, height: 844 } },
     startedAt: new Date(started).toISOString(),
     completedAt: new Date().toISOString(),
-    durationMs: Date.now() - started,
+    durationMs: activeElapsedMs(),
+    pausedDurationMs: pause?.pausedDurationMs?.() || 0,
     pagesScanned: visited.size,
     discoveredPages: queued.size,
     pageLimit: maxPages,

@@ -176,3 +176,12 @@ Fixed a runtime ReferenceError in the scan queue environment payload (`maxConcur
 - Replaces the flat issue feed with compact category accordions and nested findings containing evidence, affected URL, check ID, recommended verification, and QA verification steps.
 - Keeps `Expand all` and `Collapse all` controls for fast report review while opening high-priority groups by default.
 - Build marker, response header, and `/health` report version `0.7.8`.
+
+## v0.7.9 — Pause and resume scans
+
+- Adds owner-authorized pause and resume controls for both queued and running scans.
+- Active crawls pause only at safe page boundaries, keep their isolated browser context, and continue the same job without saving partial results.
+- Paused time does not consume the scan watchdog or reported active scan duration.
+- Stop remains available while paused, and cancellation wakes paused work immediately.
+- The live progress UI exposes clear paused state, resume action, accessible pressed state, and frozen elapsed/ETA indicators.
+- Build marker, response header, crawler user agent, and `/health` report version `0.7.9`.

@@ -7,6 +7,7 @@ import { browserStatus, closeBrowser, scanWebsite } from './crawler.mjs';
 import { closeDatabase, completeScan, createReportShare, databaseStatus, failScan, getHistory, getReport, initDatabase, queueScan, revokeReportShare, startScan } from './database.mjs';
 import { accountDeletionStatus, authenticationStatus, changePassword, clearAuthCookies, deleteAccount, importSession, requestPasswordRecovery, resolveActor, signIn, signOutCurrent, signOutEverywhere, signUp, updateRecoveredPassword } from './auth.mjs';
 import { resolveIdentity } from './identity.mjs';
+import { createPauseControl } from './pause-control.mjs';
 import { assertPublicUrl, isAllowedOrigin } from './security.mjs';
 
 const root = fileURLToPath(new URL('../dist/', import.meta.url));
@@ -27,7 +28,7 @@ const pageConcurrency = Number.isFinite(configuredPageConcurrency) && configured
 const allowedOrigins = (process.env.ALLOWED_ORIGINS || '').split(',').map((value) => value.trim()).filter(Boolean);
 const apiToken = process.env.API_TOKEN || '';
 const appBaseUrl = (process.env.APP_BASE_URL || '').trim().replace(/\/$/, '');
-const appVersion = '0.7.8';
+const appVersion = '0.7.9';
 const requests = new Map();
 const authRequests = new Map();
 const scanProgress = new Map();
@@ -70,7 +71,7 @@ function scheduleProgressCleanup(scanId) {
 
 function refreshQueuePositions() {
   scanQueue.forEach((job, index) => updateScanProgress(job.scanId, {
-    phase: 'queued',
+    phase: job.pause.paused ? 'paused' : 'queued',
     percent: 1,
     queuePosition: index + 1,
     queuedScans: scanQueue.length,
@@ -83,7 +84,7 @@ function refreshQueuePositions() {
 async function processScanJob(job) {
   activeScans += 1;
   refreshQueuePositions();
-  const { scanId, target, environment, scanContext, userId, controller } = job;
+  const { scanId, target, environment, scanContext, userId, controller, pause } = job;
   const startedAt = Date.now();
   try {
     if (scanContext) await startScan(scanId);
@@ -95,22 +96,28 @@ async function processScanJob(job) {
     const scanTask = scanWebsite(target.href, {
       maxPages, timeout, scanId, environment, concurrency: pageConcurrency,
       signal: controller.signal,
-      onProgress: (state) => updateScanProgress(scanId, { ...state, activeScans, queuedScans: scanQueue.length, maxConcurrentScans })
+      pause,
+      onProgress: (state) => {
+        job.lastProgress = state;
+        if (!pause.paused) updateScanProgress(scanId, { ...state, activeScans, queuedScans: scanQueue.length, maxConcurrentScans });
+      }
     });
     scanTask.catch(() => {});
     const watchdogTask = new Promise((_, reject) => {
-      watchdog = setTimeout(() => {
-        const error = new Error(`Scan watchdog exceeded ${Math.round(scanTimeoutMs / 60000)} minutes`);
+      watchdog = setInterval(() => {
+        if (Date.now() - startedAt - pause.pausedDurationMs() < scanTimeoutMs) return;
+        const error = new Error(`Scan watchdog exceeded ${Math.round(scanTimeoutMs / 60000)} active minutes`);
         controller.abort(error);
+        clearInterval(watchdog);
         reject(error);
-      }, scanTimeoutMs);
+      }, 1000);
       watchdog.unref?.();
     });
     let report;
     try {
       report = await Promise.race([scanTask, watchdogTask]);
     } finally {
-      clearTimeout(watchdog);
+      clearInterval(watchdog);
     }
     updateScanProgress(scanId, {
       phase: 'saving', percent: 98, pagesScanned: report.pagesScanned, discoveredPages: report.discoveredPages,
@@ -151,7 +158,9 @@ async function processScanJob(job) {
 
 function drainScanQueue() {
   while (activeScans < maxConcurrentScans && scanQueue.length) {
-    const job = scanQueue.shift();
+    const runnableIndex = scanQueue.findIndex((job) => !job.pause.paused);
+    if (runnableIndex < 0) break;
+    const [job] = scanQueue.splice(runnableIndex, 1);
     refreshQueuePositions();
     void processScanJob(job);
   }
@@ -378,6 +387,40 @@ const server = createServer(async (request, response) => {
   }
 
   const cancelScanMatch = requestUrl.pathname.match(/^\/api\/scans\/([0-9a-f-]{36})$/i);
+  if (request.method === 'PATCH' && cancelScanMatch) {
+    if (!sameOriginJsonMutation(request, requestUrl, originAllowed)) return sendJson(response, 403, { error: 'Request is not allowed.' });
+    try {
+      const actor = await resolveActor(request);
+      const scanId = cancelScanMatch[1];
+      const job = scanJobs.get(scanId) || scanQueue.find((candidate) => candidate.scanId === scanId);
+      if (!job || job.userId !== actor.userId) return sendJson(response, 404, { error: 'Running scan not found.' }, origin, { 'set-cookie': actor.cookies });
+      const body = await readJson(request);
+      const action = String(body.action || '').toLowerCase();
+      if (!['pause', 'resume'].includes(action)) return sendJson(response, 400, { error: 'Action must be pause or resume.' }, origin, { 'set-cookie': actor.cookies });
+      const queued = scanQueue.includes(job);
+      if (action === 'pause') {
+        job.pause.pause();
+        updateScanProgress(scanId, {
+          ...(job.lastProgress || {}), phase: 'paused', pausedFrom: queued ? 'queued' : (job.lastProgress?.phase || 'scanning'),
+          queuePosition: queued ? scanQueue.indexOf(job) + 1 : 0, estimatedRemainingMs: null, currentUrl: ''
+        });
+      } else {
+        job.pause.resume();
+        const resumedPhase = queued ? 'queued' : (job.lastProgress?.phase || 'scanning');
+        updateScanProgress(scanId, {
+          ...(job.lastProgress || {}), phase: resumedPhase, pausedFrom: '',
+          queuePosition: queued ? scanQueue.indexOf(job) + 1 : 0
+        });
+        refreshQueuePositions();
+        queueMicrotask(drainScanQueue);
+      }
+      return sendJson(response, 200, { scanId, status: action === 'pause' ? 'paused' : 'running' }, origin, { 'set-cookie': actor.cookies });
+    } catch (error) {
+      if (error?.message === 'Request body is too large.') return sendJson(response, 413, { error: error.message }, origin);
+      return sendJson(response, 503, { error: 'The scan state could not be changed.' }, origin);
+    }
+  }
+
   if (request.method === 'DELETE' && cancelScanMatch) {
     if (!sameOriginJsonMutation(request, requestUrl, originAllowed)) return sendJson(response, 403, { error: 'Request is not allowed.' });
     try {
@@ -471,7 +514,7 @@ const server = createServer(async (request, response) => {
       scanId = requestedScanId || crypto.randomUUID();
       if (scanProgress.has(scanId) || scanQueue.some((job) => job.scanId === scanId)) return sendJson(response, 409, { error: 'That scan is already running.' }, origin, { 'set-cookie': actor.cookies });
       const environment = {
-        crawlerVersion: '0.7.8',
+        crawlerVersion: '0.7.9',
         browser: 'Chromium via Playwright 1.63.0',
         viewport: { width: 390, height: 844, deviceScaleFactor: 2, mobile: true },
         pageConcurrency,
@@ -488,7 +531,7 @@ const server = createServer(async (request, response) => {
         phase: 'queued', percent: 1, targetHost: target.hostname, queuePosition, queuedScans: scanQueue.length + 1,
         activeScans, maxConcurrentScans, pagesScanned: 0, discoveredPages: 0, checksRun: 0, issuesFound: 0
       });
-      const job = { scanId, target, environment, scanContext, userId: actor.userId, controller: new AbortController() };
+      const job = { scanId, target, environment, scanContext, userId: actor.userId, controller: new AbortController(), pause: createPauseControl(), lastProgress: null };
       scanJobs.set(scanId, job);
       scanQueue.push(job);
       refreshQueuePositions();

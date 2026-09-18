@@ -33,15 +33,19 @@
     return Boolean(activeScan?.running);
   }
 
+  function scanButtonLabel() {
+    return activeScan?.paused ? 'Paused' : 'Running';
+  }
+
   function syncScanButtons() {
     $$('[data-scroll-scan]').forEach((button) => {
-      button.textContent = scanIsRunning() ? 'Running' : 'Run a scan';
+      button.textContent = scanIsRunning() ? scanButtonLabel() : 'Run a scan';
       button.classList.toggle('is-running', scanIsRunning());
       button.setAttribute('aria-label', scanIsRunning() ? 'Show running scan progress' : 'Run a scan');
     });
     const submit = form?.querySelector('button[type="submit"]');
     if (submit) {
-      submit.innerHTML = scanIsRunning() ? 'Running <span aria-hidden="true">↗</span>' : 'Hunt bugs <span aria-hidden="true">→</span>';
+      submit.innerHTML = scanIsRunning() ? `${scanButtonLabel()} <span aria-hidden="true">↗</span>` : 'Hunt bugs <span aria-hidden="true">→</span>';
       submit.setAttribute('aria-label', scanIsRunning() ? 'Show running scan progress' : 'Hunt bugs');
     }
     const stop = $('#stopScan');
@@ -49,6 +53,13 @@
       stop.hidden = !scanIsRunning();
       stop.disabled = Boolean(activeScan?.stopping);
       stop.textContent = activeScan?.stopping ? 'Stopping…' : 'Stop scan';
+    }
+    const pause = $('#pauseScan');
+    if (pause) {
+      pause.hidden = !scanIsRunning();
+      pause.disabled = Boolean(activeScan?.changingPause || activeScan?.stopping);
+      pause.textContent = activeScan?.changingPause ? 'Updating…' : activeScan?.paused ? 'Resume scan' : 'Pause scan';
+      pause.setAttribute('aria-pressed', activeScan?.paused ? 'true' : 'false');
     }
   }
 
@@ -636,11 +647,16 @@
   }
 
   function progressStageLabel(phase) {
-    return ({ queued: 'Queued', starting: 'Starting browser for', discovering: 'Discovering pages on', scanning: 'Scanning', analyzing: 'Analyzing', saving: 'Saving report for', cancelling: 'Stopping scan for', cancelled: 'Scan stopped for', complete: 'Completed', failed: 'Scan failed for' })[phase] || 'Inspecting';
+    return ({ queued: 'Queued', starting: 'Starting browser for', discovering: 'Discovering pages on', scanning: 'Scanning', paused: 'Paused', analyzing: 'Analyzing', saving: 'Saving report for', cancelling: 'Stopping scan for', cancelled: 'Scan stopped for', complete: 'Completed', failed: 'Scan failed for' })[phase] || 'Inspecting';
   }
 
   function applyProgress(state = {}) {
-    if (scanIsRunning()) activeScan.lastState = { ...state };
+    if (scanIsRunning()) {
+      activeScan.lastState = { ...state };
+      if (state.phase === 'paused') activeScan.paused = true;
+      else if (!['cancelling', 'cancelled'].includes(state.phase)) activeScan.paused = false;
+      syncScanButtons();
+    }
     const percent = Math.max(0, Math.min(100, Number(state.percent) || 0));
     $('#scanPercent').textContent = `${percent}%`;
     $('#scanBar').style.width = `${percent}%`;
@@ -661,6 +677,9 @@
     } else if (state.phase === 'starting') {
       $('#scanCurrent').textContent = 'Worker acquired. Starting isolated Chromium session…';
       $('#scanEta').textContent = 'calculating';
+    } else if (state.phase === 'paused') {
+      $('#scanCurrent').textContent = 'Paused at a safe checkpoint. Resume when you are ready.';
+      $('#scanEta').textContent = 'paused';
     } else if (state.currentUrl) {
       try {
         const current = new URL(state.currentUrl);
@@ -678,7 +697,8 @@
     const phases = ['queued', 'discovering', 'scanning', 'analyzing', 'saving'];
     const normalizedPhase = state.phase === 'starting' ? 'discovering' : state.phase;
     const terminalFailure = state.phase === 'failed' || state.phase === 'cancelled';
-    const currentIndex = state.phase === 'complete' ? phases.length : terminalFailure ? -1 : Math.max(0, phases.indexOf(normalizedPhase));
+    const effectivePhase = state.phase === 'paused' ? (state.pausedFrom || 'scanning') : normalizedPhase;
+    const currentIndex = state.phase === 'complete' ? phases.length : terminalFailure ? -1 : Math.max(0, phases.indexOf(effectivePhase));
     $$('.scan-steps li').forEach((item, index) => {
       item.classList.toggle('done', index < currentIndex || state.phase === 'complete');
       item.classList.toggle('active', currentIndex >= 0 && index === currentIndex && state.phase !== 'complete');
@@ -697,7 +717,8 @@
     applyProgress({ phase: 'queued', percent: 1, pagesScanned: 0, discoveredPages: 0, checksRun: 0, issuesFound: 0, elapsedMs: 0, estimatedRemainingMs: null });
     $('#scanCurrent').textContent = 'Preparing isolated Chromium session…';
     progressTimer = setInterval(() => {
-      $('#scanElapsed').textContent = formatDuration(Date.now() - progressStartedAt);
+      if (activeScan?.paused) return;
+      $('#scanElapsed').textContent = formatDuration(Date.now() - progressStartedAt - (activeScan?.totalPausedMs || 0));
     }, 1000);
   }
 
@@ -738,9 +759,12 @@
     activeShareToken = '';
     const scanId = crypto.randomUUID();
     const controller = new AbortController();
-    activeScan = { id: scanId, url: url.href, running: true, stopping: false, cancelled: false, controller, lastState: null };
+    activeScan = { id: scanId, url: url.href, running: true, stopping: false, cancelled: false, paused: false, changingPause: false, pauseStartedAt: 0, totalPausedMs: 0, controller, lastState: null };
     beginProgress(url);
-    const timeout = setTimeout(() => controller.abort(), 30 * 60_000);
+    const timeout = setInterval(() => {
+      const livePause = activeScan?.paused && activeScan.pauseStartedAt ? Date.now() - activeScan.pauseStartedAt : 0;
+      if (Date.now() - progressStartedAt - (activeScan?.totalPausedMs || 0) - livePause >= 30 * 60_000) controller.abort();
+    }, 1000);
     progressPollTimer = setInterval(() => pollScanProgress(scanId), 700);
     setTimeout(() => pollScanProgress(scanId), 150);
     try {
@@ -789,9 +813,46 @@
     } finally {
       clearInterval(progressTimer);
       clearInterval(progressPollTimer);
-      clearTimeout(timeout);
+      clearInterval(timeout);
     }
   }
+
+  $('#pauseScan').addEventListener('click', async () => {
+    if (!scanIsRunning() || activeScan.changingPause || activeScan.stopping) return;
+    const scan = activeScan;
+    const action = scan.paused ? 'resume' : 'pause';
+    scan.changingPause = true;
+    syncScanButtons();
+    try {
+      const response = await fetch(`/api/scans/${encodeURIComponent(scan.id)}`, {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json', accept: 'application/json' },
+        body: JSON.stringify({ action })
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(payload.error || `The scan could not ${action}.`);
+      if (action === 'pause') {
+        scan.paused = true;
+        scan.pauseStartedAt = Date.now();
+        applyProgress({ ...(scan.lastState || {}), phase: 'paused', pausedFrom: scan.lastState?.phase || 'scanning', estimatedRemainingMs: null, currentUrl: '' });
+        message.textContent = 'Scan paused. You can resume or stop it.';
+      } else {
+        if (scan.pauseStartedAt) scan.totalPausedMs += Date.now() - scan.pauseStartedAt;
+        scan.pauseStartedAt = 0;
+        scan.paused = false;
+        message.textContent = 'Scan resumed.';
+        await pollScanProgress(scan.id);
+      }
+      message.classList.remove('error');
+    } catch (error) {
+      message.textContent = error.message;
+      message.classList.add('error');
+      showToast(error.message);
+    } finally {
+      scan.changingPause = false;
+      syncScanButtons();
+    }
+  });
 
   $('#stopScan').addEventListener('click', async () => {
     if (!scanIsRunning() || activeScan.stopping) return;

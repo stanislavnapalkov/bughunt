@@ -88,6 +88,9 @@ h1 em { color: var(--accent); font-style: normal; }
 .live-scan-grid strong { display: block; margin-top: .18rem; font-size: .9rem; overflow-wrap: anywhere; }
 .scan-current { margin: .85rem 0 0; color: var(--muted); font-size: .78rem; overflow-wrap: anywhere; min-height: 1.2em; }
 .scan-progress-actions { display: flex; justify-content: flex-end; margin-top: 1rem; }
+.button-pause { min-height: 2.55rem; border-color: #b5c91f; background: rgba(181,201,31,.12); color: #e9fa62; }
+.button-pause:hover { background: rgba(181,201,31,.24); color: #fff; }
+.button-pause:disabled { cursor: wait; opacity: .65; }
 .button-stop { min-height: 2.55rem; border-color: #9d4334; background: rgba(116,46,36,.25); color: #ffad9b; }
 .button-stop:hover { background: #5b241d; color: #fff; }
 .button-stop:disabled { cursor: wait; opacity: .65; }
