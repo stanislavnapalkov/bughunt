@@ -1,4 +1,4 @@
-# BugHunt — Playwright crawler MVP
+# BugHunt — Playwright crawler with PostgreSQL history
 
 BugHunt is now a working full-stack website quality scanner. The Node API opens public pages in Chromium, crawls same-origin links, and returns a prioritized report to the responsive front end.
 
@@ -25,6 +25,10 @@ npm start
 
 Open `http://localhost:3000`. Health check: `GET /health`. Scan endpoint: `POST /api/scan` with JSON `{ "url": "https://example.com" }`.
 
+When `DATABASE_URL` is configured, scan jobs and results are normalized into PostgreSQL and can be reopened at `/?report=<scan-id>` or fetched from `GET /api/reports/<scan-id>`. `GET /api/history` returns the current anonymous user's scan history. Repeated scans of a project automatically include score deltas plus new, resolved, and unchanged issue counts.
+
+The schema is created automatically at startup and includes `users`, `projects`, `scans`, `scanned_pages`, `issues`, `subscriptions`, and `usage_events`. Scans move through `queued`, `running`, `completed`, and `failed` states. Row Level Security is enabled on every application table so a Supabase public API key cannot read server-owned data.
+
 ## Deploy with Docker
 
 The included image pins Playwright and its Chromium runtime to the same version.
@@ -46,6 +50,11 @@ Copy `.env.example` to `.env` and adjust:
 - `NAVIGATION_TIMEOUT_MS` — per-page timeout, capped at 45 seconds
 - `ALLOWED_ORIGINS` — comma-separated browser origins when the UI is hosted separately
 - `API_TOKEN` — optional Bearer token for private API clients; do not embed it in a public browser app
+- `DATABASE_URL` — PostgreSQL connection string; persistence remains optional when omitted
+- `DATABASE_SSL` — set to `require` only when your PostgreSQL provider requires TLS with a non-system CA
+- `DATABASE_POOL_SIZE` — PostgreSQL connection-pool size, capped at 10
+- `REPORT_RETENTION_DAYS` — saved-report lifetime, from 1 to 365 days
+- `SESSION_SECRET` — long random value used to sign anonymous-user cookies; required for stable history across deploys
 
 ## Security controls included
 
@@ -62,6 +71,8 @@ For an internet-scale commercial service, run browser workers in disposable sand
 - `server/index.mjs` — HTTP API, rate limits, static hosting, and security headers
 - `server/crawler.mjs` — Playwright browser agent and scoring
 - `server/security.mjs` — URL, DNS, origin, and SSRF protections
+- `server/database.mjs` — PostgreSQL schema, lifecycle persistence, history, and regression comparison
+- `server/identity.mjs` — signed anonymous session identity, ready to be replaced by account authentication
 - `dist/` — responsive front end
 - `test/` — security-focused unit tests
 - `Dockerfile` — production container

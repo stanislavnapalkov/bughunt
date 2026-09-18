@@ -95,7 +95,7 @@ async function inspectPage(page, target, timeout) {
   if (data.domContentLoaded && data.domContentLoaded > 3000) pageIssues.push(issue('medium', 'PERFORMANCE', 'DOM content loads slowly', 'Reduce render-blocking work and server response time.', `${data.domContentLoaded}ms to DOMContentLoaded`, target.href));
   if (data.transferBytes > 3_000_000) pageIssues.push(issue('medium', 'PERFORMANCE', 'Page transfer size is heavy', 'Compress and defer non-critical assets.', `${(data.transferBytes / 1_000_000).toFixed(1)} MB transferred`, target.href));
   if (data.resourceCount > 120) pageIssues.push(issue('low', 'PERFORMANCE', 'Page makes many network requests', 'Bundle, defer, or remove non-critical resources.', `${data.resourceCount} resources`, target.href));
-  return { issues: pageIssues, links: data.links, metrics: data };
+  return { issues: pageIssues, links: data.links, metrics: data, finalUrl: finalUrl.href, httpStatus: response?.status() || null };
 }
 
 export async function scanWebsite(rawUrl, options = {}) {
@@ -126,7 +126,7 @@ export async function scanWebsite(rawUrl, options = {}) {
       try {
         const result = await inspectPage(page, current, timeout);
         allIssues.push(...result.issues);
-        pageMetrics.push({ url: current.href, ...result.metrics });
+        pageMetrics.push({ url: current.href, finalUrl: result.finalUrl, httpStatus: result.httpStatus, ...result.metrics });
         for (const href of result.links.slice(0, 40)) {
           try {
             const candidate = new URL(href, current);
@@ -149,9 +149,10 @@ export async function scanWebsite(rawUrl, options = {}) {
     else counts.minor += 1;
   }
   return {
-    scanId: crypto.randomUUID(),
+    scanId: options.scanId || crypto.randomUUID(),
     target: firstUrl.href,
     browser: 'Chromium · mobile viewport',
+    environment: options.environment || { browser: 'Chromium', viewport: { width: 390, height: 844 } },
     startedAt: new Date(started).toISOString(),
     completedAt: new Date().toISOString(),
     durationMs: Date.now() - started,

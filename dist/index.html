@@ -22,6 +22,7 @@
     </a>
     <nav aria-label="Primary navigation">
       <a href="#how">How it works</a>
+      <a href="#history">History</a>
       <a href="#battle">Battle</a>
       <a href="#pricing">Pricing</a>
     </nav>
@@ -81,7 +82,7 @@
         <div class="metrics" id="metrics"></div>
         <div class="report-grid">
           <article class="issues-card">
-            <div class="section-title"><div><p class="kicker">PRIORITY QUEUE</p><h3>Issues worth fixing</h3></div><button class="icon-button" id="copyReport" type="button" aria-label="Copy report summary" title="Copy report">⧉</button></div>
+            <div class="section-title"><div><p class="kicker">PRIORITY QUEUE</p><h3>Issues worth fixing</h3></div><div class="report-actions"><button class="icon-button" id="shareReport" type="button" aria-label="Copy shareable report link" title="Copy shareable link">↗</button><button class="icon-button" id="copyReport" type="button" aria-label="Copy report summary" title="Copy report">⧉</button></div></div>
             <div id="issues"></div>
           </article>
           <aside class="breakdown-card">
@@ -92,6 +93,16 @@
           </aside>
         </div>
       </div>
+    </section>
+
+    <section class="history" id="history">
+      <div class="section-intro history-intro">
+        <p class="kicker">SCAN HISTORY</p>
+        <h2>Progress you can prove.</h2>
+        <p>Reopen past reports, compare scores, and spot regressions across repeated scans.</p>
+      </div>
+      <p class="history-state" id="historyState">Loading saved scans…</p>
+      <div class="history-list" id="historyList"></div>
     </section>
 
     <section class="how" id="how">
