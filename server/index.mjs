@@ -23,12 +23,14 @@ const rateLimit = Number(process.env.RATE_LIMIT_PER_MINUTE || 8);
 const timeout = Number(process.env.NAVIGATION_TIMEOUT_MS || 25000);
 const configuredScanTimeout = Number(process.env.BUGHUNT_SCAN_TIMEOUT_MS || 25 * 60_000);
 const scanTimeoutMs = Number.isFinite(configuredScanTimeout) && configuredScanTimeout >= 60_000 ? Math.min(Math.floor(configuredScanTimeout), 60 * 60_000) : 25 * 60_000;
+const configuredScanBudget = Number(process.env.BUGHUNT_SCAN_TIME_BUDGET_MS || Math.max(60_000, scanTimeoutMs - 120_000));
+const scanTimeBudgetMs = Number.isFinite(configuredScanBudget) && configuredScanBudget >= 60_000 ? Math.min(Math.floor(configuredScanBudget), Math.max(60_000, scanTimeoutMs - 30_000)) : Math.max(60_000, scanTimeoutMs - 120_000);
 const configuredPageConcurrency = Number(process.env.BUGHUNT_PAGE_CONCURRENCY || 2);
 const pageConcurrency = Number.isFinite(configuredPageConcurrency) && configuredPageConcurrency > 0 ? Math.min(Math.floor(configuredPageConcurrency), 6) : 2;
 const allowedOrigins = (process.env.ALLOWED_ORIGINS || '').split(',').map((value) => value.trim()).filter(Boolean);
 const apiToken = process.env.API_TOKEN || '';
 const appBaseUrl = (process.env.APP_BASE_URL || '').trim().replace(/\/$/, '');
-const appVersion = '0.8.2';
+const appVersion = '0.8.3';
 const workerId = crypto.randomUUID();
 const requests = new Map();
 const authRequests = new Map();
@@ -104,7 +106,7 @@ async function processScanJob(job) {
     });
     let watchdog;
     const scanTask = scanWebsite(target.href, {
-      maxPages, timeout, scanId, environment, concurrency: pageConcurrency,
+      maxPages, timeout, scanId, environment, concurrency: pageConcurrency, timeBudgetMs: scanTimeBudgetMs,
       signal: controller.signal,
       pause,
       onSnapshot: (snapshot) => { job.partialReport = snapshot; },
@@ -117,7 +119,7 @@ async function processScanJob(job) {
     const watchdogTask = new Promise((_, reject) => {
       watchdog = setInterval(() => {
         if (Date.now() - startedAt - pause.pausedDurationMs() < scanTimeoutMs) return;
-        const error = new Error(`Scan watchdog exceeded ${Math.round(scanTimeoutMs / 60000)} active minutes`);
+        const error = new Error(`Scan hard timeout exceeded ${Math.round(scanTimeoutMs / 60000)} active minutes. Partial results could not be finalized in time.`);
         controller.abort(error);
         clearInterval(watchdog);
         reject(error);
@@ -288,7 +290,7 @@ const server = createServer(async (request, response) => {
     response.writeHead(204, { ...securityHeaders, 'access-control-allow-origin': origin, 'access-control-allow-methods': 'POST, OPTIONS', 'access-control-allow-headers': 'content-type, authorization', vary: 'origin' });
     return response.end();
   }
-  if (request.method === 'GET' && requestUrl.pathname === '/health') return sendJson(response, 200, { status: 'ok', version: appVersion, activeScans, queuedScans: scanQueue.length, maxConcurrentScans, pageConcurrency, scanTimeoutMs, queueBackend: databaseStatus() === 'connected' ? 'postgresql' : 'memory', browser: browserStatus(), database: databaseStatus() });
+  if (request.method === 'GET' && requestUrl.pathname === '/health') return sendJson(response, 200, { status: 'ok', version: appVersion, activeScans, queuedScans: scanQueue.length, maxConcurrentScans, pageConcurrency, scanTimeoutMs, scanTimeBudgetMs, queueBackend: databaseStatus() === 'connected' ? 'postgresql' : 'memory', browser: browserStatus(), database: databaseStatus() });
 
   if (request.method === 'GET' && requestUrl.pathname === '/api/auth/session') {
     if (!originAllowed) return sendJson(response, 403, { error: 'Origin is not allowed.' });
@@ -613,7 +615,7 @@ const server = createServer(async (request, response) => {
       scanId = requestedScanId || crypto.randomUUID();
       if (scanProgress.has(scanId) || scanQueue.some((job) => job.scanId === scanId)) return sendJson(response, 409, { error: 'That scan is already running.' }, origin, { 'set-cookie': actor.cookies });
       const environment = {
-        crawlerVersion: '0.8.2',
+        crawlerVersion: '0.8.3',
         browser: 'Chromium via Playwright 1.63.0',
         viewport: { width: 390, height: 844, deviceScaleFactor: 2, mobile: true },
         flowMode: 'public-read-only',

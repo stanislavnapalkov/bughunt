@@ -462,6 +462,10 @@ export async function scanWebsite(rawUrl, options = {}) {
   const timeout = Math.max(5000, Math.min(Number(options.timeout) || 25000, 45000));
   const requestedConcurrency = Number(options.concurrency);
   const concurrency = Math.max(1, Math.min(Number.isFinite(requestedConcurrency) && requestedConcurrency > 0 ? Math.floor(requestedConcurrency) : 4, 6));
+  const requestedTimeBudget = Number(options.timeBudgetMs);
+  const timeBudgetMs = Number.isFinite(requestedTimeBudget) && requestedTimeBudget >= 60_000 ? Math.floor(requestedTimeBudget) : 20 * 60_000;
+  const flowReserveMs = Math.min(180_000, Math.max(60_000, Math.floor(timeBudgetMs * 0.15)));
+  const crawlDeadlineMs = Math.max(60_000, timeBudgetMs - flowReserveMs);
   const onProgress = typeof options.onProgress === 'function' ? options.onProgress : () => {};
   const emitProgress = (payload) => {
     try { onProgress({ elapsedMs: activeElapsedMs(), ...payload }); } catch {}
@@ -473,7 +477,7 @@ export async function scanWebsite(rawUrl, options = {}) {
     deviceScaleFactor: 2,
     isMobile: true,
     hasTouch: true,
-    userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1 BugHunt/0.8.2'
+    userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1 BugHunt/0.8.3'
   };
   try {
     context = await browser.newContext(contextOptions);
@@ -497,6 +501,8 @@ export async function scanWebsite(rawUrl, options = {}) {
   let checksPassed = 0;
   let pagesCompleted = 0;
   let userFlows = [];
+  let stopReason = '';
+  let timeBudgetReached = false;
   const buildReport = (partial = false) => {
     const issues = deduplicate(allIssues);
     const rawPenalty = issues.reduce((sum, item) => sum + severityWeight[item.severity], 0);
@@ -515,7 +521,8 @@ export async function scanWebsite(rawUrl, options = {}) {
       startedAt: new Date(started).toISOString(), completedAt: partial ? null : new Date().toISOString(),
       durationMs: activeElapsedMs(), pausedDurationMs: pause?.pausedDurationMs?.() || 0,
       pagesScanned: pagesCompleted, discoveredPages: queued.size, pageLimit: maxPages,
-      crawlComplete: !partial && queue.length === 0, checksRun, checksPassed, score, counts,
+      crawlComplete: !partial && queue.length === 0 && !stopReason, stopReason: stopReason || null, timeBudgetMs,
+      checksRun, checksPassed, score, counts,
       signals: categories.map((category) => ({ key: category.toLowerCase().replaceAll(' ', '_'), label: category.replace(/\b\w/g, (char) => char.toUpperCase()), score: scoreFor(issues, category) })),
       issues, testCatalog: buildTestCatalog(allChecks), pages: [...pageMetrics], userFlows: [...userFlows],
       partial, persisted: partial ? false : undefined
@@ -535,6 +542,30 @@ export async function scanWebsite(rawUrl, options = {}) {
     if (!queued.has(key)) { queued.add(key); queue.push(candidate); }
   }
   emitProgress({ phase: 'scanning', percent: 8, pagesScanned: 0, discoveredPages: queued.size, checksRun: 0, issuesFound: 0, currentUrl: firstUrl.href });
+
+  // Prioritize the v0.8.x user-flow checks before a potentially large site crawl.
+  // This guarantees useful Flow QA results even when a large site reaches its scan budget.
+  await waitIfPaused();
+  throwIfAborted();
+  emitProgress({ phase: 'flows', percent: 6, pagesScanned: 0, discoveredPages: queued.size, checksRun, issuesFound: allIssues.length, currentUrl: firstUrl.href, estimatedRemainingMs: null });
+  try {
+    const flowResult = await runSafeFlows({
+      context, startUrl: firstUrl.href, timeout, signal, waitIfPaused,
+      onProgress: (state) => emitProgress({
+        ...state, pagesScanned: pagesCompleted, discoveredPages: queued.size,
+        checksRun, issuesFound: allIssues.length
+      })
+    });
+    userFlows = flowResult.flows;
+    allIssues.push(...flowResult.issues);
+    allChecks.push(...flowResult.checks);
+    checksRun += flowResult.checksRun;
+    checksPassed += flowResult.checksPassed;
+    emitSnapshot();
+  } catch (error) {
+    throwIfAborted();
+    allIssues.push(issue('medium', 'RELIABILITY', 'Flow QA engine could not finish', 'BugHunt could not complete the safe user-flow pass.', String(error?.message || error).slice(0, 300), firstUrl.href, 'rel-flow-engine-failure'));
+  }
 
   const inspectOne = async (current) => {
     await waitIfPaused();
@@ -562,8 +593,13 @@ export async function scanWebsite(rawUrl, options = {}) {
     while (queue.length && visited.size < maxPages) {
       await waitIfPaused();
       throwIfAborted();
+      if (activeElapsedMs() >= crawlDeadlineMs) {
+        timeBudgetReached = true;
+        stopReason = 'time_budget';
+        break;
+      }
       const batch = [];
-      while (queue.length && batch.length < concurrency && visited.size < maxPages) {
+      while (queue.length && batch.length < concurrency && visited.size < maxPages && activeElapsedMs() < crawlDeadlineMs) {
         const current = queue.shift();
         const key = crawlKey(current);
         if (visited.has(key)) continue;
@@ -617,21 +653,7 @@ export async function scanWebsite(rawUrl, options = {}) {
       emitSnapshot();
     }
 
-    await waitIfPaused();
-    throwIfAborted();
-    const flowResult = await runSafeFlows({
-      context, startUrl: firstUrl.href, timeout, signal, waitIfPaused,
-      onProgress: (state) => emitProgress({
-        ...state, pagesScanned: pagesCompleted, discoveredPages: queued.size,
-        checksRun, issuesFound: allIssues.length
-      })
-    });
-    userFlows = flowResult.flows;
-    allIssues.push(...flowResult.issues);
-    allChecks.push(...flowResult.checks);
-    checksRun += flowResult.checksRun;
-    checksPassed += flowResult.checksPassed;
-    emitSnapshot();
+    if (!stopReason && queue.length && visited.size >= maxPages) stopReason = 'page_limit';
   } finally {
     signal?.removeEventListener('abort', closeOnAbort);
     await context.close().catch(() => {});

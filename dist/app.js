@@ -540,9 +540,12 @@
     const complete = data.crawlComplete !== false;
     const discovered = Number(data.discoveredPages || data.pagesScanned || 0);
     const pageLimit = Number(data.pageLimit || 0);
+    const stopReason = data.stopReason || '';
     $('#crawlNotice').textContent = complete
       ? `Site crawl completed: ${data.pagesScanned} internal page${data.pagesScanned === 1 ? '' : 's'} scanned. Sitemap and internal links are used for discovery.`
-      : `Safety limit reached: ${data.pagesScanned} of at least ${discovered} discovered internal pages were scanned${pageLimit ? ` (limit ${pageLimit})` : ''}. Raise BUGHUNT_MAX_PAGES to scan more.`;
+      : stopReason === 'time_budget'
+        ? `Time budget reached safely: ${data.pagesScanned} of at least ${discovered} discovered internal pages were scanned. The report was saved instead of failing the whole scan; Flow QA results are preserved.`
+        : `Safety limit reached: ${data.pagesScanned} of at least ${discovered} discovered internal pages were scanned${pageLimit ? ` (limit ${pageLimit})` : ''}. Raise BUGHUNT_MAX_PAGES to scan more.`;
 
     const catalog = $('#testCatalog');
     catalog.replaceChildren();

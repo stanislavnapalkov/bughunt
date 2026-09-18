@@ -215,3 +215,12 @@ Fixed a runtime ReferenceError in the scan queue environment payload (`maxConcur
 - Add-to-cart is allowed only inside the disposable scan browser context; checkout, payment, messaging, deletion, unsubscribe, and purchase confirmation remain blocked.
 - Each flow records explicit reproduction steps plus Expected and Actual results for every step.
 - Product/cart discovery is semantic and URL-aware, with manual/not-applicable fallback when a site does not expose the required public controls.
+
+
+## v0.8.3 — graceful scan budgets
+
+- Flow QA runs before the large site crawl, so Home → Search → Product → Cart evidence is not lost on large sites.
+- A scan now stops scheduling new pages before the hard worker timeout and saves the completed results instead of failing the whole scan.
+- Reports distinguish `time_budget` from the page safety limit.
+- `BUGHUNT_SCAN_TIME_BUDGET_MS` controls the graceful budget; the hard `BUGHUNT_SCAN_TIMEOUT_MS` remains a last-resort watchdog.
+- `/health` exposes both values.
