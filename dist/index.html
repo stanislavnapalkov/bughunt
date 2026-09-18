@@ -79,6 +79,9 @@
           <div><span>ETA</span><strong id="scanEta">calculating</strong></div>
         </div>
         <p class="scan-current" id="scanCurrent">Preparing isolated Chromium session…</p>
+        <div class="scan-progress-actions">
+          <button class="button button-stop" id="stopScan" type="button">Stop scan</button>
+        </div>
         <ul class="scan-steps" aria-label="Scan progress">
           <li class="active" data-phase="queued">Queued</li><li data-phase="discovering">Discovering pages</li><li data-phase="scanning">Scanning pages</li><li data-phase="analyzing">Analyzing results</li><li data-phase="saving">Saving report</li>
         </ul>
@@ -99,7 +102,8 @@
         <div class="report-grid">
           <article class="issues-card">
             <div class="section-title"><div><p class="kicker">PRIORITY QUEUE</p><h3>Issues worth fixing</h3></div><div class="report-actions"><button class="icon-button" id="shareReport" type="button" aria-label="Copy shareable report link" title="Copy shareable link">↗</button><button class="icon-button" id="copyReport" type="button" aria-label="Copy report summary" title="Copy report">⧉</button></div></div>
-            <div id="issues"></div>
+            <div class="issue-overview"><p id="issueSummary">Findings are grouped by category and priority.</p><div><button class="text-button" id="expandIssues" type="button">Expand all</button><button class="text-button" id="collapseIssues" type="button">Collapse all</button></div></div>
+            <div class="issue-groups" id="issues"></div>
           </article>
           <aside class="breakdown-card">
             <p class="kicker">QUALITY SIGNALS</p>
@@ -233,6 +237,24 @@
     <div class="account-panel">
       <span>Email</span><strong id="settingsEmail"></strong>
     </div>
+    <section class="security-zone" aria-labelledby="changePasswordTitle">
+      <p class="kicker">SECURITY</p>
+      <h3 id="changePasswordTitle">Change password</h3>
+      <p>Confirm your current password, then use a unique passphrase of at least 15 characters. All sessions will be signed out.</p>
+      <form class="auth-form" id="changePasswordForm">
+        <label>Current password
+          <input id="currentPassword" type="password" autocomplete="current-password" maxlength="128" required>
+        </label>
+        <label>New password
+          <input id="newPassword" type="password" autocomplete="new-password" minlength="15" maxlength="128" required>
+        </label>
+        <label>Confirm new password
+          <input id="confirmNewPassword" type="password" autocomplete="new-password" minlength="15" maxlength="128" required>
+        </label>
+        <p class="auth-message" id="changePasswordMessage" aria-live="polite"></p>
+        <button class="button button-primary" type="submit">Update password</button>
+      </form>
+    </section>
     <button class="button button-secondary account-action" id="logoutAllButton" type="button">Sign out on all devices</button>
     <div class="danger-zone">
       <p class="kicker">DANGER ZONE</p>
@@ -247,6 +269,6 @@
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
   <script src="./app.js" defer></script>
-<div id="buildBadge" class="build-badge" aria-label="BugHunt build version">Build v0.7.7</div>
+<div id="buildBadge" class="build-badge" aria-label="BugHunt build version">Build v0.7.8</div>
 </body>
 </html>

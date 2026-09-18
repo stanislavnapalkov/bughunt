@@ -44,6 +44,12 @@
       submit.innerHTML = scanIsRunning() ? 'Running <span aria-hidden="true">↗</span>' : 'Hunt bugs <span aria-hidden="true">→</span>';
       submit.setAttribute('aria-label', scanIsRunning() ? 'Show running scan progress' : 'Hunt bugs');
     }
+    const stop = $('#stopScan');
+    if (stop) {
+      stop.hidden = !scanIsRunning();
+      stop.disabled = Boolean(activeScan?.stopping);
+      stop.textContent = activeScan?.stopping ? 'Stopping…' : 'Stop scan';
+    }
   }
 
   function showActiveScan() {
@@ -252,11 +258,59 @@
 
   $('#accountSettingsOpen').addEventListener('click', () => {
     if (!currentUser) return;
+    $('#changePasswordForm').reset();
+    $('#changePasswordMessage').textContent = '';
+    $('#changePasswordMessage').className = 'auth-message';
+    $('#deletePassword').value = '';
     $('#deleteAccountButton').disabled = !accountDeletionConfigured;
     $('#deleteMessage').textContent = accountDeletionConfigured ? '' : 'Account deletion requires the server-only Supabase service-role key.';
     $('#accountDialog').showModal();
   });
   $('#accountClose').addEventListener('click', () => $('#accountDialog').close());
+  $('#changePasswordForm').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const submit = form.querySelector('button[type="submit"]');
+    const status = $('#changePasswordMessage');
+    const currentPassword = $('#currentPassword').value;
+    const newPassword = $('#newPassword').value;
+    const confirmation = $('#confirmNewPassword').value;
+    if (newPassword !== confirmation) {
+      status.textContent = 'New passwords do not match.';
+      status.className = 'auth-message error';
+      return;
+    }
+    if (currentPassword === newPassword) {
+      status.textContent = 'Choose a password different from the current password.';
+      status.className = 'auth-message error';
+      return;
+    }
+    submit.disabled = true;
+    status.textContent = 'Verifying and updating password…';
+    status.className = 'auth-message';
+    try {
+      const response = await fetch('/api/auth/change-password', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', accept: 'application/json' },
+        body: JSON.stringify({ currentPassword, newPassword })
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(payload.error || 'Password change failed.');
+      form.reset();
+      $('#accountDialog').close();
+      renderAccount(null);
+      clearPrivateView();
+      await loadHistory();
+      showToast('Password updated. Sign in again.');
+      setAuthMode('login');
+      authDialog.showModal();
+    } catch (error) {
+      status.textContent = error.message;
+      status.className = 'auth-message error';
+    } finally {
+      submit.disabled = false;
+    }
+  });
   $('#logoutAllButton').addEventListener('click', async () => {
     try {
       const response = await fetch('/api/auth/logout-all', { method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json' }, body: '{}' });
@@ -309,24 +363,131 @@
     parent.append(node);
   }
 
-  function addIssue(parent, item) {
-    const row = document.createElement('div');
-    row.className = 'issue';
+  const severityRank = { critical: 4, high: 3, medium: 2, low: 1 };
+  const verificationGuidance = {
+    PERFORMANCE: 'Re-test on a stable connection, inspect the network and performance timelines, then compare before and after the fix.',
+    ACCESSIBILITY: 'Confirm with keyboard-only navigation and a screen reader; automated findings require human verification.',
+    'MOBILE UX': 'Reproduce on a real touch device at the reported viewport and verify target size, spacing, zoom, and orientation.',
+    SECURITY: 'Review the response headers and browser console, apply the control at the server or edge, then scan again.',
+    RELIABILITY: 'Repeat the flow and inspect failed requests, console errors, redirects, and server responses.',
+    SEO: 'Inspect the rendered document metadata and validate the corrected page with a search-engine-friendly fetch.',
+    FORMS: 'Exercise valid, invalid, empty, and boundary inputs and confirm accessible errors plus preserved user input.',
+    UX: 'Reproduce with a realistic user task and verify the behavior with at least one human reviewer.'
+  };
+
+  function issueLocation(item) {
+    if (!item.page) return 'Site-wide';
+    try {
+      const url = new URL(item.page);
+      return `${url.pathname}${url.search}` || '/';
+    } catch { return item.page; }
+  }
+
+  function issueBlock(label, value, code = false) {
+    const block = document.createElement('div');
+    block.className = 'issue-block';
+    const heading = document.createElement('span');
+    heading.textContent = label;
+    const content = document.createElement(code ? 'code' : 'p');
+    content.textContent = value || 'Not provided by this automated check.';
+    block.append(heading, content);
+    return block;
+  }
+
+  function addIssueFinding(parent, item) {
+    const row = document.createElement('details');
+    row.className = 'issue-finding';
+    row.open = item.severity === 'critical';
+    const summary = document.createElement('summary');
     const severity = document.createElement('span');
     severity.className = `severity ${item.severity}`;
     severity.setAttribute('aria-label', `${item.severity} severity`);
     const body = document.createElement('div');
+    body.className = 'issue-finding-title';
     const title = document.createElement('h4');
     title.textContent = item.title;
-    const detail = document.createElement('p');
-    detail.textContent = `${item.detail}${item.evidence ? ` Evidence: ${item.evidence}` : ''}${item.page ? ` · ${new URL(item.page).pathname || '/'}` : ''}`;
-    body.append(title, detail);
-    const tag = document.createElement('span');
-    tag.className = 'tag';
-    tag.textContent = item.category;
-    row.append(severity, body, tag);
+    const meta = document.createElement('p');
+    meta.textContent = `${item.severity.toUpperCase()} · ${issueLocation(item)}`;
+    body.append(title, meta);
+    const chevron = document.createElement('span');
+    chevron.className = 'issue-chevron';
+    chevron.textContent = '›';
+    summary.append(severity, body, chevron);
+
+    const detail = document.createElement('div');
+    detail.className = 'issue-body';
+    const grid = document.createElement('div');
+    grid.className = 'issue-body-grid';
+    grid.append(
+      issueBlock('What this means', item.detail),
+      issueBlock('Evidence', item.evidence || 'No additional raw evidence was captured.'),
+      issueBlock('Affected page', item.page || 'Site-wide', true),
+      issueBlock('Automated check', item.checkId || item.category, true),
+      issueBlock('Recommended verification', verificationGuidance[item.category] || verificationGuidance.UX)
+    );
+    const stepsBlock = document.createElement('div');
+    stepsBlock.className = 'issue-block';
+    const stepsTitle = document.createElement('span');
+    stepsTitle.textContent = 'QA verification steps';
+    const steps = document.createElement('ol');
+    steps.className = 'issue-verify';
+    [`Open ${issueLocation(item)} in the reported mobile browser environment.`, `Inspect or reproduce: ${item.title}.`, 'Confirm the evidence, apply the fix, and repeat the same check to verify the regression is gone.'].forEach((text) => {
+      const step = document.createElement('li');
+      step.textContent = text;
+      steps.append(step);
+    });
+    stepsBlock.append(stepsTitle, steps);
+    detail.append(grid, stepsBlock);
+    row.append(summary, detail);
     parent.append(row);
   }
+
+  function renderIssues(items = []) {
+    const root = $('#issues');
+    root.replaceChildren();
+    const summary = $('#issueSummary');
+    if (!items.length) {
+      summary.textContent = 'No automated failures. Continue with exploratory and human accessibility testing.';
+      const emptyState = document.createElement('p');
+      emptyState.className = 'coverage-empty';
+      emptyState.textContent = 'All automated checks passed. This is not a guarantee that the site is bug-free.';
+      root.append(emptyState);
+      return;
+    }
+    const groups = new Map();
+    items.forEach((item) => {
+      const category = item.category || 'OTHER';
+      if (!groups.has(category)) groups.set(category, []);
+      groups.get(category).push(item);
+    });
+    summary.textContent = `${items.length} finding${items.length === 1 ? '' : 's'} across ${groups.size} categor${groups.size === 1 ? 'y' : 'ies'}. Open a category, then a finding for evidence and verification steps.`;
+    const ordered = [...groups.entries()].sort((a, b) => Math.max(...b[1].map((item) => severityRank[item.severity] || 0)) - Math.max(...a[1].map((item) => severityRank[item.severity] || 0)));
+    for (const [category, findings] of ordered) {
+      findings.sort((a, b) => (severityRank[b.severity] || 0) - (severityRank[a.severity] || 0));
+      const group = document.createElement('details');
+      group.className = 'issue-group';
+      group.open = findings.some((item) => item.severity === 'critical' || item.severity === 'high');
+      const groupSummary = document.createElement('summary');
+      const label = document.createElement('span');
+      label.textContent = category;
+      const meta = document.createElement('strong');
+      const urgent = findings.filter((item) => item.severity === 'critical' || item.severity === 'high').length;
+      meta.textContent = `${findings.length} finding${findings.length === 1 ? '' : 's'}${urgent ? ` · ${urgent} high priority` : ''}`;
+      groupSummary.append(label, meta);
+      const list = document.createElement('div');
+      list.className = 'issue-list';
+      findings.forEach((item) => addIssueFinding(list, item));
+      group.append(groupSummary, list);
+      root.append(group);
+    }
+  }
+
+  $('#expandIssues').addEventListener('click', () => {
+    $$('#issues details').forEach((item) => { item.open = true; });
+  });
+  $('#collapseIssues').addEventListener('click', () => {
+    $$('#issues details').forEach((item) => { item.open = false; });
+  });
 
   function addSignal(parent, signal) {
     const wrapper = document.createElement('div');
@@ -455,10 +616,7 @@
     addMetric(metrics, 'Minor', data.counts.minor, '');
     addMetric(metrics, 'Passed', data.counts.passed, 'good');
 
-    const issues = $('#issues');
-    issues.replaceChildren();
-    if (data.issues.length === 0) addIssue(issues, { severity: 'low', category: 'QA', title: 'No automated issues found', detail: 'Continue with exploratory and human accessibility testing.' });
-    data.issues.forEach((item) => addIssue(issues, item));
+    renderIssues(Array.isArray(data.issues) ? data.issues : []);
 
     const breakdown = $('#breakdown');
     breakdown.replaceChildren();
@@ -478,7 +636,7 @@
   }
 
   function progressStageLabel(phase) {
-    return ({ queued: 'Queued', starting: 'Starting browser for', discovering: 'Discovering pages on', scanning: 'Scanning', analyzing: 'Analyzing', saving: 'Saving report for', complete: 'Completed', failed: 'Scan failed for' })[phase] || 'Inspecting';
+    return ({ queued: 'Queued', starting: 'Starting browser for', discovering: 'Discovering pages on', scanning: 'Scanning', analyzing: 'Analyzing', saving: 'Saving report for', cancelling: 'Stopping scan for', cancelled: 'Scan stopped for', complete: 'Completed', failed: 'Scan failed for' })[phase] || 'Inspecting';
   }
 
   function applyProgress(state = {}) {
@@ -511,13 +669,19 @@
     } else if (state.phase === 'analyzing') $('#scanCurrent').textContent = 'Combining page results and calculating quality signals…';
     else if (state.phase === 'saving') $('#scanCurrent').textContent = 'Persisting report and regression baseline…';
     else if (state.phase === 'complete') $('#scanCurrent').textContent = 'Scan complete.';
+    else if (state.phase === 'cancelling') $('#scanCurrent').textContent = 'Closing pages and releasing the browser worker…';
+    else if (state.phase === 'cancelled') {
+      $('#scanCurrent').textContent = 'Scan stopped. Partial results were discarded.';
+      $('#scanEta').textContent = 'stopped';
+    }
 
     const phases = ['queued', 'discovering', 'scanning', 'analyzing', 'saving'];
     const normalizedPhase = state.phase === 'starting' ? 'discovering' : state.phase;
-    const currentIndex = state.phase === 'complete' ? phases.length : Math.max(0, phases.indexOf(normalizedPhase));
+    const terminalFailure = state.phase === 'failed' || state.phase === 'cancelled';
+    const currentIndex = state.phase === 'complete' ? phases.length : terminalFailure ? -1 : Math.max(0, phases.indexOf(normalizedPhase));
     $$('.scan-steps li').forEach((item, index) => {
       item.classList.toggle('done', index < currentIndex || state.phase === 'complete');
-      item.classList.toggle('active', index === currentIndex && state.phase !== 'complete');
+      item.classList.toggle('active', currentIndex >= 0 && index === currentIndex && state.phase !== 'complete');
     });
   }
 
@@ -543,7 +707,7 @@
       if (!response.ok) return null;
       const state = await response.json();
       applyProgress(state);
-      if (state.phase === 'complete' || state.phase === 'failed') clearInterval(progressPollTimer);
+      if (state.phase === 'complete' || state.phase === 'failed' || state.phase === 'cancelled') clearInterval(progressPollTimer);
       return state;
     } catch { return null; }
   }
@@ -552,6 +716,10 @@
     while (!signal.aborted) {
       const state = await pollScanProgress(scanId);
       if (state?.phase === 'failed') throw new Error(state.error || 'The scan failed.');
+      if (state?.phase === 'cancelled') {
+        const error = new DOMException('Scan stopped by user.', 'AbortError');
+        throw error;
+      }
       if (state?.phase === 'complete') {
         const resultResponse = await fetch(`/api/scan-result/${encodeURIComponent(scanId)}`, { headers: { accept: 'application/json' }, cache: 'no-store', signal });
         const result = await resultResponse.json().catch(() => ({}));
@@ -570,7 +738,7 @@
     activeShareToken = '';
     const scanId = crypto.randomUUID();
     const controller = new AbortController();
-    activeScan = { id: scanId, url: url.href, running: true, controller, lastState: null };
+    activeScan = { id: scanId, url: url.href, running: true, stopping: false, cancelled: false, controller, lastState: null };
     beginProgress(url);
     const timeout = setTimeout(() => controller.abort(), 30 * 60_000);
     progressPollTimer = setInterval(() => pollScanProgress(scanId), 700);
@@ -596,18 +764,67 @@
       message.classList.remove('error');
     } catch (error) {
       clearInterval(progressPollTimer);
+      const cancelled = activeScan?.id === scanId && activeScan.cancelled;
+      if (error.name === 'AbortError' && !cancelled) {
+        fetch(`/api/scans/${encodeURIComponent(scanId)}`, {
+          method: 'DELETE',
+          headers: { 'content-type': 'application/json', accept: 'application/json' },
+          body: '{}'
+        }).catch(() => {});
+      }
       if (activeScan?.id === scanId) { activeScan.running = false; syncScanButtons(); }
-      progress.hidden = true;
-      empty.hidden = false;
-      message.textContent = error.name === 'AbortError' ? 'The scan exceeded 30 minutes. The crawler stopped waiting for the browser response.' : error.message;
-      message.classList.add('error');
-      input.focus();
+      if (cancelled) {
+        progress.hidden = false;
+        empty.hidden = true;
+        applyProgress({ ...(activeScan.lastState || {}), phase: 'cancelled', percent: 100, estimatedRemainingMs: null });
+        message.textContent = 'Scan stopped. No partial report was saved.';
+        message.classList.remove('error');
+      } else {
+        progress.hidden = true;
+        empty.hidden = false;
+        message.textContent = error.name === 'AbortError' ? 'The scan exceeded 30 minutes. The browser worker is being stopped.' : error.message;
+        message.classList.add('error');
+        input.focus();
+      }
     } finally {
       clearInterval(progressTimer);
       clearInterval(progressPollTimer);
       clearTimeout(timeout);
     }
   }
+
+  $('#stopScan').addEventListener('click', async () => {
+    if (!scanIsRunning() || activeScan.stopping) return;
+    const scan = activeScan;
+    scan.stopping = true;
+    syncScanButtons();
+    applyProgress({ ...(scan.lastState || {}), phase: 'cancelling', estimatedRemainingMs: null });
+    try {
+      const response = await fetch(`/api/scans/${encodeURIComponent(scan.id)}`, {
+        method: 'DELETE',
+        headers: { 'content-type': 'application/json', accept: 'application/json' },
+        body: '{}'
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(payload.error || 'The scan could not be stopped.');
+      scan.cancelled = true;
+      scan.running = false;
+      scan.controller.abort();
+      clearInterval(progressTimer);
+      clearInterval(progressPollTimer);
+      applyProgress({ ...(scan.lastState || {}), phase: 'cancelled', percent: 100, estimatedRemainingMs: null });
+      syncScanButtons();
+      message.textContent = 'Scan stopped. No partial report was saved.';
+      message.classList.remove('error');
+      await loadHistory();
+    } catch (error) {
+      scan.stopping = false;
+      syncScanButtons();
+      message.textContent = error.message;
+      message.classList.add('error');
+      showToast(error.message);
+    }
+  });
 
   form.addEventListener('submit', (event) => {
     event.preventDefault();

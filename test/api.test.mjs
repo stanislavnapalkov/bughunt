@@ -19,7 +19,12 @@ test('serves health and rejects private scan targets', async () => {
     });
     const health = await fetch(`http://127.0.0.1:${port}/health`);
     assert.equal(health.status, 200);
-    assert.deepEqual(await health.json(), { status: 'ok', activeScans: 0, database: 'disabled' });
+    const healthPayload = await health.json();
+    assert.equal(healthPayload.status, 'ok');
+    assert.equal(healthPayload.version, '0.7.8');
+    assert.equal(healthPayload.activeScans, 0);
+    assert.equal(healthPayload.queuedScans, 0);
+    assert.equal(healthPayload.database, 'disabled');
     const session = await fetch(`http://127.0.0.1:${port}/api/auth/session`);
     assert.equal(session.status, 200);
     assert.deepEqual(await session.json(), { configured: false, accountDeletionConfigured: false, authenticated: false, user: null });
@@ -31,6 +36,14 @@ test('serves health and rejects private scan targets', async () => {
       method: 'POST', headers: { 'content-type': 'application/json', origin: 'https://attacker.example', 'sec-fetch-site': 'cross-site' }, body: '{}'
     });
     assert.equal(crossSiteLogout.status, 403);
+    const missingScan = await fetch(`http://127.0.0.1:${port}/api/scans/123e4567-e89b-12d3-a456-426614174000`, {
+      method: 'DELETE', headers: { 'content-type': 'application/json' }, body: '{}'
+    });
+    assert.equal(missingScan.status, 404);
+    const crossSiteCancel = await fetch(`http://127.0.0.1:${port}/api/scans/123e4567-e89b-12d3-a456-426614174000`, {
+      method: 'DELETE', headers: { 'content-type': 'application/json', origin: 'https://attacker.example', 'sec-fetch-site': 'cross-site' }, body: '{}'
+    });
+    assert.equal(crossSiteCancel.status, 403);
     const history = await fetch(`http://127.0.0.1:${port}/api/history`);
     assert.equal(history.status, 503);
     assert.match(history.headers.get('set-cookie') || '', /^bughunt_session=/);

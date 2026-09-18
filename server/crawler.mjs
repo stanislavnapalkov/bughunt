@@ -442,6 +442,12 @@ function buildTestCatalog(checks) {
 
 export async function scanWebsite(rawUrl, options = {}) {
   const started = Date.now();
+  const signal = options.signal;
+  const throwIfAborted = () => {
+    if (!signal?.aborted) return;
+    throw signal.reason instanceof Error ? signal.reason : new DOMException('Scan aborted.', 'AbortError');
+  };
+  throwIfAborted();
   const firstUrl = await assertPublicUrl(rawUrl);
   const requestedMaxPages = Number(options.maxPages);
   const maxPages = Math.max(1, Math.min(Number.isFinite(requestedMaxPages) && requestedMaxPages > 0 ? Math.floor(requestedMaxPages) : 250, 1000));
@@ -459,7 +465,7 @@ export async function scanWebsite(rawUrl, options = {}) {
     deviceScaleFactor: 2,
     isMobile: true,
     hasTouch: true,
-    userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1 BugHunt/0.7.4'
+    userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1 BugHunt/0.7.8'
   };
   try {
     context = await browser.newContext(contextOptions);
@@ -470,6 +476,9 @@ export async function scanWebsite(rawUrl, options = {}) {
     browser = await getBrowser();
     context = await browser.newContext(contextOptions);
   }
+  const closeOnAbort = () => { void context?.close().catch(() => {}); };
+  signal?.addEventListener('abort', closeOnAbort, { once: true });
+  throwIfAborted();
   const queue = [firstUrl];
   const queued = new Set([crawlKey(firstUrl)]);
   const visited = new Set();
@@ -482,6 +491,7 @@ export async function scanWebsite(rawUrl, options = {}) {
 
   emitProgress({ phase: 'discovering', percent: 3, pagesScanned: 0, discoveredPages: 1, checksRun: 0, issuesFound: 0, currentUrl: firstUrl.href });
   const sitemapUrls = await discoverSitemapUrls(context, firstUrl, maxPages);
+  throwIfAborted();
   for (const candidate of sitemapUrls) {
     const key = crawlKey(candidate);
     if (!queued.has(key)) { queued.add(key); queue.push(candidate); }
@@ -489,6 +499,7 @@ export async function scanWebsite(rawUrl, options = {}) {
   emitProgress({ phase: 'scanning', percent: 8, pagesScanned: 0, discoveredPages: queued.size, checksRun: 0, issuesFound: 0, currentUrl: firstUrl.href });
 
   const inspectOne = async (current) => {
+    throwIfAborted();
     const page = await context.newPage();
     let timer;
     try {
@@ -500,6 +511,7 @@ export async function scanWebsite(rawUrl, options = {}) {
       const result = await Promise.race([inspection, hardTimeout]);
       return { current, result };
     } catch (error) {
+      throwIfAborted();
       return { current, error };
     } finally {
       clearTimeout(timer);
@@ -509,6 +521,7 @@ export async function scanWebsite(rawUrl, options = {}) {
 
   try {
     while (queue.length && visited.size < maxPages) {
+      throwIfAborted();
       const batch = [];
       while (queue.length && batch.length < concurrency && visited.size < maxPages) {
         const current = queue.shift();
@@ -520,7 +533,9 @@ export async function scanWebsite(rawUrl, options = {}) {
       if (!batch.length) continue;
 
       const results = await Promise.all(batch.map(inspectOne));
+      throwIfAborted();
       for (const entry of results) {
+        throwIfAborted();
         const { current, result, error } = entry;
         if (result) {
           allIssues.push(...result.issues);
@@ -560,8 +575,12 @@ export async function scanWebsite(rawUrl, options = {}) {
         });
       }
     }
-  } finally { await context.close(); }
+  } finally {
+    signal?.removeEventListener('abort', closeOnAbort);
+    await context.close().catch(() => {});
+  }
 
+  throwIfAborted();
   emitProgress({ phase: 'analyzing', percent: 96, pagesScanned: pagesCompleted, discoveredPages: queued.size, pageLimit: maxPages, checksRun, issuesFound: allIssues.length, currentUrl: '' });
   const issues = deduplicate(allIssues);
   const rawPenalty = issues.reduce((sum, item) => sum + severityWeight[item.severity], 0);

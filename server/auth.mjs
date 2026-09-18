@@ -151,6 +151,16 @@ export async function updateRecoveredPassword(request, password) {
   await client.auth.signOut({ scope: 'global' });
 }
 
+export async function changePassword(request, currentPassword, newPassword) {
+  const { client, user } = await currentSession(request);
+  if (!user.email) throw new Error('A verified email address is required.');
+  const verification = await authClient().auth.signInWithPassword({ email: user.email, password: currentPassword });
+  if (verification.error || verification.data.user?.id !== user.id) throw new Error('Current password is incorrect.');
+  const { error } = await client.auth.updateUser({ password: newPassword });
+  if (error) throw error;
+  await client.auth.signOut({ scope: 'global' });
+}
+
 export async function signOutEverywhere(request) {
   const { client } = await currentSession(request);
   const { error } = await client.auth.signOut({ scope: 'global' });

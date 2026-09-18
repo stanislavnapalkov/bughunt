@@ -168,3 +168,11 @@ Fixed a runtime ReferenceError in the scan queue environment payload (`maxConcur
 - Opening a saved report no longer reuses or hides the active scan progress UI.
 - `Scan another site` redirects to the current live scan while one is still running.
 - Build marker and `/health` report version `0.7.7`.
+
+## v0.7.8 — Controlled cancellation, secure password changes, and structured findings
+
+- Adds an owner-authorized `Stop scan` action for queued and running scans. Running Chromium pages are closed and partial reports are discarded.
+- Adds in-account password changes with current-password verification, 15–128 character passphrases, and global session revocation.
+- Replaces the flat issue feed with compact category accordions and nested findings containing evidence, affected URL, check ID, recommended verification, and QA verification steps.
+- Keeps `Expand all` and `Collapse all` controls for fast report review while opening high-priority groups by default.
+- Build marker, response header, and `/health` report version `0.7.8`.
