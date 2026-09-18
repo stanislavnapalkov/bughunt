@@ -263,3 +263,6 @@ footer { display: grid; grid-template-columns: 1fr auto 1fr; align-items: center
 .run-scan-button.is-running { position: relative; padding-left: 1.9rem; }
 .run-scan-button.is-running::before { content: ''; position: absolute; left: .75rem; top: 50%; width: .55rem; height: .55rem; border-radius: 999px; background: currentColor; transform: translateY(-50%); animation: running-pulse 1.25s ease-in-out infinite; }
 @keyframes running-pulse { 0%,100% { opacity: .35; transform: translateY(-50%) scale(.8); } 50% { opacity: 1; transform: translateY(-50%) scale(1.1); } }
+.flow-repro { padding: .85rem 1rem; border: 1px dashed var(--line); border-radius: .75rem; background: rgba(205,226,47,.025); }
+.flow-repro strong { display: block; margin-bottom: .45rem; font-size: .76rem; text-transform: uppercase; letter-spacing: .06em; }
+.flow-repro ol { margin: 0; padding-left: 1.2rem; color: var(--muted); font-size: .74rem; line-height: 1.55; }

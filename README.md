@@ -196,7 +196,7 @@ Fixed a runtime ReferenceError in the scan queue environment payload (`maxConcur
 - Progress, interim report, pause, resume, cancellation, and deletion endpoints all enforce the scan owner on the server.
 - Build marker, response header, crawler user agent, and `/health` report version `0.8.0`.
 
-## v0.8.1 — Flow QA Engine (safe public mode)
+## v0.8.2 — Flow QA Engine (safe public mode)
 
 - Adds a real browser-driven Flow QA phase after the page crawl.
 - Executes a read-only public navigation journey, including a same-origin internal destination.
@@ -206,4 +206,12 @@ Fixed a runtime ReferenceError in the scan queue environment payload (`maxConcur
 - Adds a compact expandable Flow QA report with Action, Expected, Actual, Evidence, URL, and per-step status.
 - Confirmed flow failures enter the prioritized issue list and affect the quality score; manual and not-applicable steps do not create false failures.
 - Adds pause/cancellation checkpoints between flow actions and a dedicated `Testing flows` progress phase.
-- Build marker, response header, crawler user agent, and `/health` report version `0.8.1`.
+- Build marker, response header, crawler user agent, and `/health` report version `0.8.2`.
+
+## v0.8.2 — Flow QA Engine: Home → Search → Product → Cart
+
+- Adds an isolated commerce-style journey: Home → Search → Product → Add to Cart → Cart.
+- Search is executed only when it is a safe same-origin GET flow.
+- Add-to-cart is allowed only inside the disposable scan browser context; checkout, payment, messaging, deletion, unsubscribe, and purchase confirmation remain blocked.
+- Each flow records explicit reproduction steps plus Expected and Actual results for every step.
+- Product/cart discovery is semantic and URL-aware, with manual/not-applicable fallback when a site does not expose the required public controls.

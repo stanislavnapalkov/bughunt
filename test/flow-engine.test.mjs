@@ -21,3 +21,10 @@ test('blocks persistent or destructive actions in public flow mode', () => {
   assert.equal(isProtectedAction('/courses/introduction'), false);
   assert.equal(isProtectedAction('/search?q=book'), false);
 });
+
+test('allows isolated add-to-cart exploration but blocks purchase completion', () => {
+  assert.equal(isProtectedAction('Add to cart'), false);
+  assert.equal(isProtectedAction('/cart'), false);
+  assert.equal(isProtectedAction('Checkout'), true);
+  assert.equal(isProtectedAction('Place order'), true);
+});

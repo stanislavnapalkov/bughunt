@@ -35,6 +35,197 @@ function safeText(value, limit = 500) {
   return String(value || '').replace(/\s+/g, ' ').trim().slice(0, limit);
 }
 
+
+
+async function runCommerceJourney({ page, startUrl, timeout, signal, waitIfPaused, onProgress, recordCheck, issues }) {
+  const flow = makeFlow('home-search-product-cart', 'Home → Search → Product → Cart', 'Runs a safe commerce-style journey in an isolated browser context. It may add an item to the temporary cart, but never enters checkout, pays, sends messages, or deletes data.');
+  flow.safety = 'isolated-cart-mutation';
+  const origin = new URL(startUrl).origin;
+  const throwIfAborted = () => {
+    if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : new DOMException('Scan aborted.', 'AbortError');
+  };
+  const push = (step, checkId, severity = 'high') => {
+    addStep(flow, step);
+    if (checkId && ['passed','failed'].includes(step.status)) {
+      recordCheck(checkId, flow, step, step.status === 'passed', severity);
+      if (step.status === 'failed') issues.push({ severity, category: 'UX', title: `${flow.name}: ${step.name} failed`, detail: step.expected, evidence: step.actual, page: step.url || startUrl, checkId });
+    }
+  };
+
+  try {
+    throwIfAborted();
+    await waitIfPaused();
+    onProgress({ phase: 'flows', percent: 96, currentUrl: startUrl, flow: flow.name });
+    const homeResponse = await page.goto(startUrl, { waitUntil: 'domcontentloaded', timeout });
+    await page.waitForLoadState('networkidle', { timeout: Math.min(5000, timeout) }).catch(() => {});
+    const homePassed = Boolean(homeResponse) && homeResponse.status() < 400 && new URL(page.url()).origin === origin;
+    push({
+      name: 'Open Home',
+      action: `Open ${startUrl}`,
+      expected: 'The home page loads on the same origin without an HTTP error.',
+      actual: homeResponse ? `HTTP ${homeResponse.status()}; ${page.url()}` : 'No main-document response was received.',
+      evidence: `Role=${classifyUrlRole(page.url())}`,
+      status: homePassed ? 'passed' : 'failed', url: page.url()
+    }, 'flow-commerce-home', 'high');
+    if (!homePassed) return flow;
+
+    const searchInput = page.locator('input[type="search"],input[name="q"],input[name*="search" i],input[placeholder*="search" i]').first();
+    if (!await searchInput.isVisible().catch(() => false)) {
+      push({ name: 'Search', action: 'Find the public search control.', expected: 'A visible site-search field is available.', actual: 'No visible public search input was detected.', evidence: '', status: 'not_applicable', url: page.url() });
+      return flow;
+    }
+
+    const searchMeta = await searchInput.evaluate((input) => {
+      const form = input.form;
+      return { method: (form?.method || 'get').toLowerCase(), action: form?.action || location.href, hasPassword: Boolean(form?.querySelector('input[type="password"]')) };
+    });
+    let safeSearch = false;
+    try {
+      const action = new URL(searchMeta.action, page.url());
+      safeSearch = action.origin === origin && !/(?:checkout|payment|delete|unsubscribe)/i.test(`${action.pathname}${action.search}`);
+    } catch {}
+    if (searchMeta.method !== 'get' || searchMeta.hasPassword || !safeSearch) {
+      push({ name: 'Search', action: 'Submit a public search query.', expected: 'Search can be exercised with a same-origin GET request and no credentials.', actual: `method=${searchMeta.method}; sameOrigin=${safeSearch}; passwordField=${searchMeta.hasPassword}`, evidence: 'Unsafe or stateful searches are not submitted automatically.', status: 'manual', url: page.url() });
+      return flow;
+    }
+
+    const seed = await page.locator('a[href]').evaluateAll((links, originValue) => {
+      const visible = (el) => Boolean(el.offsetWidth || el.offsetHeight || el.getClientRects().length);
+      const clean = (value) => String(value || '').replace(/\s+/g, ' ').trim();
+      for (const link of links) {
+        if (!visible(link)) continue;
+        try {
+          const u = new URL(link.href, location.href);
+          if (u.origin !== originValue || !/(?:products?|items?|courses?|lessons?)\//i.test(u.pathname)) continue;
+          const label = clean(link.textContent || link.getAttribute('aria-label'));
+          if (label.length >= 3 && label.length <= 80) return label;
+        } catch {}
+      }
+      const heading = [...document.querySelectorAll('main h2,main h3,article h2,article h3')].map((el) => clean(el.textContent)).find((text) => text.length >= 3 && text.length <= 80);
+      return heading || 'test';
+    }, origin).catch(() => 'test');
+    const query = safeText(seed, 64);
+    const beforeSearch = page.url();
+    await searchInput.fill(query);
+    await searchInput.press('Enter');
+    await page.waitForLoadState('domcontentloaded', { timeout: Math.min(8000, timeout) }).catch(() => {});
+    await page.waitForTimeout(400);
+    const searchSameOrigin = new URL(page.url()).origin === origin;
+    const searchChanged = page.url() !== beforeSearch;
+    const searchPassed = searchSameOrigin && (searchChanged || (await page.locator('main,body').innerText().catch(() => '')).toLowerCase().includes(query.toLowerCase()));
+    push({
+      name: 'Search', action: `Enter “${query}” and submit the public GET search.`,
+      expected: 'A same-origin results or empty-state view is displayed.',
+      actual: `${searchChanged ? 'URL changed' : 'URL unchanged'}; ${page.url()}`,
+      evidence: `Query=${query}`, status: searchPassed ? 'passed' : 'failed', url: page.url()
+    }, 'flow-commerce-search', 'high');
+    if (!searchPassed) return flow;
+
+    const productCandidate = await page.locator('a[href]').evaluateAll((links, originValue) => {
+      const visible = (el) => Boolean(el.offsetWidth || el.offsetHeight || el.getClientRects().length);
+      const clean = (value) => String(value || '').replace(/\s+/g, ' ').trim();
+      const candidates = [];
+      for (const link of links) {
+        if (!visible(link)) continue;
+        try {
+          const u = new URL(link.href, location.href);
+          if (u.origin !== originValue || u.href === location.href) continue;
+          const label = clean(link.textContent || link.getAttribute('aria-label'));
+          const roleScore = /(?:products?|items?)\//i.test(u.pathname) ? 4 : /(?:courses?|lessons?)\//i.test(u.pathname) ? 3 : /product|item|course/i.test(`${link.className} ${link.getAttribute('data-testid') || ''}`) ? 2 : 0;
+          if (roleScore) candidates.push({ url: u.href, label, score: roleScore + (label ? 1 : 0) });
+        } catch {}
+      }
+      candidates.sort((a,b) => b.score-a.score);
+      return candidates[0] || null;
+    }, origin).catch(() => null);
+    if (!productCandidate) {
+      push({ name: 'Open Product', action: 'Choose a product from search results.', expected: 'Search results expose at least one same-origin product destination.', actual: 'No product-like result link was detected.', evidence: '', status: 'manual', url: page.url() });
+      return flow;
+    }
+
+    const productResponse = await page.goto(productCandidate.url, { waitUntil: 'domcontentloaded', timeout });
+    await page.waitForLoadState('networkidle', { timeout: Math.min(5000, timeout) }).catch(() => {});
+    const addButton = page.getByRole('button', { name: /add to (?:cart|bag|basket)|add item/i }).first();
+    const hasAdd = await addButton.isVisible().catch(() => false);
+    const productPassed = Boolean(productResponse) && productResponse.status() < 400 && new URL(page.url()).origin === origin && (classifyUrlRole(page.url()) === 'product' || hasAdd);
+    push({
+      name: 'Open Product', action: `Open “${safeText(productCandidate.label, 80) || new URL(productCandidate.url).pathname}” from the results.`,
+      expected: 'The selected product page loads on the same origin and exposes product content.',
+      actual: productResponse ? `HTTP ${productResponse.status()}; ${page.url()}; add-to-cart=${hasAdd}` : 'No document response was received.',
+      evidence: `Role=${classifyUrlRole(page.url())}`, status: productPassed ? 'passed' : 'failed', url: page.url()
+    }, 'flow-commerce-product', 'high');
+    if (!productPassed) return flow;
+
+    if (!hasAdd) {
+      push({ name: 'Add to Cart', action: 'Activate the product’s Add to Cart control.', expected: 'A visible Add to Cart control is available on the product page.', actual: 'No visible Add to Cart/Bag/Basket button was detected.', evidence: 'No cart mutation was attempted.', status: 'not_applicable', url: page.url() });
+      return flow;
+    }
+
+    const before = await page.evaluate(() => ({
+      url: location.href,
+      body: (document.body?.innerText || '').slice(0, 8000),
+      cartText: [...document.querySelectorAll('a[href*="cart" i],a[href*="basket" i],a[href*="bag" i],[aria-label*="cart" i],[aria-label*="basket" i]')].map((el) => (el.textContent || el.getAttribute('aria-label') || '').trim()).join(' | ')
+    }));
+    const buttonLabel = safeText(await addButton.textContent().catch(() => '') || await addButton.getAttribute('aria-label').catch(() => ''), 100);
+    await addButton.click({ timeout: Math.min(5000, timeout) });
+    await page.waitForTimeout(700);
+    await page.waitForLoadState('domcontentloaded', { timeout: Math.min(4000, timeout) }).catch(() => {});
+    const after = await page.evaluate(() => ({
+      url: location.href,
+      body: (document.body?.innerText || '').slice(0, 8000),
+      cartText: [...document.querySelectorAll('a[href*="cart" i],a[href*="basket" i],a[href*="bag" i],[aria-label*="cart" i],[aria-label*="basket" i]')].map((el) => (el.textContent || el.getAttribute('aria-label') || '').trim()).join(' | '),
+      success: /added to (?:cart|bag|basket)|item added|view cart|in your cart/i.test(document.body?.innerText || '')
+    }));
+    const cartMutationObserved = after.url !== before.url || after.cartText !== before.cartText || after.success || after.body !== before.body;
+    push({
+      name: 'Add to Cart', action: `Activate “${buttonLabel || 'Add to Cart'}” in the isolated scan session.`,
+      expected: 'The site acknowledges the cart mutation without entering checkout or payment.',
+      actual: cartMutationObserved ? `Cart state changed; current URL ${after.url}.` : 'No observable cart, URL, or confirmation-state change was detected.',
+      evidence: safeText(after.cartText || (after.success ? 'Add-to-cart confirmation detected' : 'No cart indicator changed'), 300),
+      status: cartMutationObserved ? 'passed' : 'failed', url: page.url()
+    }, 'flow-commerce-add-cart', 'high');
+    if (!cartMutationObserved) return flow;
+
+    const cartDestination = await page.locator('a[href]').evaluateAll((links, originValue) => {
+      const visible = (el) => Boolean(el.offsetWidth || el.offsetHeight || el.getClientRects().length);
+      for (const link of links) {
+        if (!visible(link)) continue;
+        try {
+          const u = new URL(link.href, location.href);
+          const label = `${link.textContent || ''} ${link.getAttribute('aria-label') || ''}`;
+          if (u.origin === originValue && (/(?:cart|basket|bag)(?:\/|$)/i.test(u.pathname) || /view cart|cart|basket|bag/i.test(label))) return u.href;
+        } catch {}
+      }
+      return null;
+    }, origin).catch(() => null);
+    if (!cartDestination) {
+      push({ name: 'Open Cart', action: 'Open the site cart after adding the item.', expected: 'A same-origin cart destination is available.', actual: 'The add-to-cart action succeeded, but no cart destination could be identified.', evidence: '', status: 'manual', url: page.url() });
+      return flow;
+    }
+
+    const cartResponse = await page.goto(cartDestination, { waitUntil: 'domcontentloaded', timeout });
+    await page.waitForLoadState('networkidle', { timeout: Math.min(5000, timeout) }).catch(() => {});
+    const cartBody = safeText(await page.locator('body').innerText().catch(() => ''), 5000);
+    const productToken = safeText(productCandidate.label, 60);
+    const cartPassed = Boolean(cartResponse) && cartResponse.status() < 400 && new URL(page.url()).origin === origin && (classifyUrlRole(page.url()) === 'cart' || /cart|basket|bag/i.test(cartBody)) && (!productToken || cartBody.toLowerCase().includes(productToken.toLowerCase()) || !/empty cart|cart is empty|basket is empty/i.test(cartBody));
+    push({
+      name: 'Open Cart', action: 'Open the cart destination and inspect its contents.',
+      expected: 'The cart page loads and reflects the item added in the isolated session.',
+      actual: cartResponse ? `HTTP ${cartResponse.status()}; ${page.url()}; itemReference=${productToken ? cartBody.toLowerCase().includes(productToken.toLowerCase()) : 'unknown'}` : 'No cart document response was received.',
+      evidence: productToken ? `Expected item reference: ${productToken}` : 'Product label unavailable', status: cartPassed ? 'passed' : 'failed', url: page.url()
+    }, 'flow-commerce-cart', 'high');
+    return flow;
+  } catch (error) {
+    throwIfAborted();
+    push({ name: 'Flow execution', action: 'Continue the Home → Search → Product → Cart journey.', expected: 'The journey completes without an automation/runtime failure.', actual: safeText(error.message), evidence: '', status: 'failed', url: page.url() || startUrl }, 'flow-commerce-runtime', 'high');
+    return flow;
+  } finally {
+    flow.reproductionSteps = flow.steps.map((step, index) => `${index + 1}. ${step.action || step.name}`).filter(Boolean);
+    flow.expectedResult = flow.steps.length ? flow.steps[flow.steps.length - 1].expected : '';
+    flow.actualResult = flow.steps.length ? flow.steps[flow.steps.length - 1].actual : '';
+  }
+}
+
 export async function runSafeFlows({ context, startUrl, timeout, signal, waitIfPaused = async () => {}, onProgress = () => {} }) {
   const flows = [];
   const issues = [];
@@ -199,6 +390,11 @@ export async function runSafeFlows({ context, startUrl, timeout, signal, waitIfP
       addStep(search, { name: 'Detect search', action: 'Look for a visible search input.', expected: 'Search is detected when the product offers it.', actual: 'No visible search field was detected on the public home page.', evidence: '', status: 'not_applicable', url: page.url() });
     }
     flows.push(search);
+
+    await waitIfPaused();
+    throwIfAborted();
+    const commerceFlow = await runCommerceJourney({ page, startUrl, timeout, signal, waitIfPaused, onProgress, recordCheck, issues });
+    flows.push(commerceFlow);
 
     await page.goto(startUrl, { waitUntil: 'domcontentloaded', timeout }).catch(() => null);
     const protectedActions = makeFlow('protected-actions', 'State-changing flows', 'Identifies sensitive actions but deliberately does not execute them in public read-only mode.');

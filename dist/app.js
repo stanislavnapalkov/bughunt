@@ -649,6 +649,20 @@
       heading.append(copy, status);
       const steps = document.createElement('div');
       steps.className = 'flow-steps';
+      if (Array.isArray(flow.reproductionSteps) && flow.reproductionSteps.length) {
+        const repro = document.createElement('div');
+        repro.className = 'flow-repro';
+        const reproTitle = document.createElement('strong');
+        reproTitle.textContent = 'Reproduction steps';
+        const reproList = document.createElement('ol');
+        flow.reproductionSteps.forEach((entry) => {
+          const item = document.createElement('li');
+          item.textContent = String(entry).replace(/^\d+\.\s*/, '');
+          reproList.append(item);
+        });
+        repro.append(reproTitle, reproList);
+        steps.append(repro);
+      }
       (flow.steps || []).forEach((step, index) => {
         const row = document.createElement('article');
         row.className = 'flow-step';
