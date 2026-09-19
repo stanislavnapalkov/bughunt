@@ -381,6 +381,7 @@
   }
 
   const severityRank = { critical: 4, high: 3, medium: 2, low: 1 };
+  const confidenceRank = { confirmed: 4, likely: 3, recommendation: 2, manual_review: 1 };
   const verificationGuidance = {
     PERFORMANCE: 'Re-test on a stable connection, inspect the network and performance timelines, then compare before and after the fix.',
     ACCESSIBILITY: 'Confirm with keyboard-only navigation and a screen reader; automated findings require human verification.',
@@ -414,7 +415,7 @@
   function addIssueFinding(parent, item) {
     const row = document.createElement('details');
     row.className = 'issue-finding';
-    row.open = item.severity === 'critical';
+    row.open = item.confidence === 'confirmed' && (item.severity === 'critical' || item.severity === 'high');
     const summary = document.createElement('summary');
     const severity = document.createElement('span');
     severity.className = `severity ${item.severity}`;
@@ -424,7 +425,7 @@
     const title = document.createElement('h4');
     title.textContent = item.title;
     const meta = document.createElement('p');
-    meta.textContent = `${item.severity.toUpperCase()} · ${issueLocation(item)}`;
+    meta.textContent = `${String(item.confidence || 'manual review').replace('_', ' ').toUpperCase()} · ${item.category || 'OTHER'} · ${issueLocation(item)}`;
     body.append(title, meta);
     const chevron = document.createElement('span');
     chevron.className = 'issue-chevron';
@@ -471,32 +472,35 @@
     root.replaceChildren();
     const summary = $('#issueSummary');
     if (!items.length) {
-      summary.textContent = 'No automated failures. Continue with exploratory and human accessibility testing.';
+      summary.textContent = 'No high-confidence failures were found by this automated pass.';
       const emptyState = document.createElement('p');
       emptyState.className = 'coverage-empty';
-      emptyState.textContent = 'All automated checks passed. This is not a guarantee that the site is bug-free.';
+      emptyState.textContent = 'Core checks passed. Deep QA and human exploratory testing can still uncover additional issues.';
       root.append(emptyState);
       return;
     }
+    const groupLabel = { confirmed: 'CONFIRMED', likely: 'LIKELY', recommendation: 'RECOMMENDATIONS', manual_review: 'MANUAL REVIEW' };
     const groups = new Map();
     items.forEach((item) => {
-      const category = item.category || 'OTHER';
-      if (!groups.has(category)) groups.set(category, []);
-      groups.get(category).push(item);
+      const confidence = item.confidence || 'manual_review';
+      if (!groups.has(confidence)) groups.set(confidence, []);
+      groups.get(confidence).push(item);
     });
-    summary.textContent = `${items.length} finding${items.length === 1 ? '' : 's'} across ${groups.size} categor${groups.size === 1 ? 'y' : 'ies'}. Open a category, then a finding for evidence and verification steps.`;
-    const ordered = [...groups.entries()].sort((a, b) => Math.max(...b[1].map((item) => severityRank[item.severity] || 0)) - Math.max(...a[1].map((item) => severityRank[item.severity] || 0)));
-    for (const [category, findings] of ordered) {
+    const confirmed = items.filter((item) => item.confidence === 'confirmed').length;
+    const likely = items.filter((item) => item.confidence === 'likely').length;
+    const recommendations = items.filter((item) => item.confidence === 'recommendation').length;
+    summary.textContent = `${confirmed} confirmed · ${likely} likely · ${recommendations} recommendation${recommendations === 1 ? '' : 's'}. Open a finding for evidence and verification steps.`;
+    const ordered = [...groups.entries()].sort((a, b) => (confidenceRank[b[0]] || 0) - (confidenceRank[a[0]] || 0));
+    for (const [confidence, findings] of ordered) {
       findings.sort((a, b) => (severityRank[b.severity] || 0) - (severityRank[a.severity] || 0));
       const group = document.createElement('details');
-      group.className = 'issue-group';
-      group.open = findings.some((item) => item.severity === 'critical' || item.severity === 'high');
+      group.className = `issue-group confidence-${confidence}`;
+      group.open = confidence === 'confirmed' || confidence === 'likely';
       const groupSummary = document.createElement('summary');
       const label = document.createElement('span');
-      label.textContent = category;
+      label.textContent = groupLabel[confidence] || confidence.replace('_', ' ').toUpperCase();
       const meta = document.createElement('strong');
-      const urgent = findings.filter((item) => item.severity === 'critical' || item.severity === 'high').length;
-      meta.textContent = `${findings.length} finding${findings.length === 1 ? '' : 's'}${urgent ? ` · ${urgent} high priority` : ''}`;
+      meta.textContent = `${findings.length} finding${findings.length === 1 ? '' : 's'}`;
       groupSummary.append(label, meta);
       const list = document.createElement('div');
       list.className = 'issue-list';
@@ -549,7 +553,7 @@
     const pageLimit = Number(data.pageLimit || 0);
     const stopReason = data.stopReason || '';
     $('#crawlNotice').textContent = complete
-      ? `Site crawl completed: ${data.pagesScanned} internal page${data.pagesScanned === 1 ? '' : 's'} scanned. Sitemap and internal links are used for discovery.`
+      ? `${data.scanMode === 'core' ? 'Core scan' : 'Site crawl'} completed: ${data.pagesScanned} internal page${data.pagesScanned === 1 ? '' : 's'} scanned. Sitemap and internal links are used for discovery.`
       : stopReason === 'time_budget'
         ? `Time budget reached safely: ${data.pagesScanned} of at least ${discovered} discovered internal pages were scanned. The report was saved instead of failing the whole scan; Flow QA results are preserved.`
         : `Safety limit reached: ${data.pagesScanned} of at least ${discovered} discovered internal pages were scanned${pageLimit ? ` (limit ${pageLimit})` : ''}. Raise BUGHUNT_MAX_PAGES to scan more.`;
@@ -749,26 +753,38 @@
     const regression = data.regression && !data.regression.baseline
       ? ` · score ${data.regression.scoreDelta >= 0 ? '+' : ''}${data.regression.scoreDelta} · ${data.regression.newIssues} new / ${data.regression.resolvedIssues} resolved`
       : '';
-    $('#reportMeta').textContent = `${interim ? 'Interim results — not saved · ' : ''}${String(data.scanMode || 'standard').toUpperCase()} · ${data.pagesScanned} page${data.pagesScanned === 1 ? '' : 's'} · ${data.checksRun ?? '—'} checks · ${(data.durationMs / 1000).toFixed(1)}s · ${data.browser}${regression}`;
+    const mode = String(data.scanMode || 'core').toLowerCase();
+    const isCore = mode === 'core';
+    $('#reportMeta').textContent = `${interim ? 'Interim results — not saved · ' : ''}${isCore ? 'CORE' : 'DEEP QA'} · ${data.pagesScanned} page${data.pagesScanned === 1 ? '' : 's'} · ${data.checksRun ?? '—'} checks · ${(data.durationMs / 1000).toFixed(1)}s${regression}`;
+    $('#reportEyebrowText').textContent = interim ? 'Interim report · scan paused' : isCore ? 'Core report' : 'Deep QA report';
+    $('#scoreRing').hidden = isCore;
     $('#scoreValue').textContent = data.score;
     $('#scoreRing').style.setProperty('--score-angle', `${data.score}%`);
     $('#scoreRing').setAttribute('aria-label', `Quality score ${data.score} out of 100`);
 
+    const confidence = data.confidenceCounts || {};
+    const issues = Array.isArray(data.issues) ? data.issues : [];
     const metrics = $('#metrics');
     metrics.replaceChildren();
-    addMetric(metrics, 'Critical', data.counts.critical, data.counts.critical ? 'bad' : 'good');
-    addMetric(metrics, 'Major', data.counts.major, data.counts.major ? 'warn' : 'good');
-    addMetric(metrics, 'Minor', data.counts.minor, '');
-    addMetric(metrics, 'Passed', data.counts.passed, 'good');
+    addMetric(metrics, 'Confirmed', confidence.confirmed ?? issues.filter((item) => item.confidence === 'confirmed').length, confidence.confirmed ? 'bad' : 'good');
+    addMetric(metrics, 'Likely', confidence.likely ?? issues.filter((item) => item.confidence === 'likely').length, confidence.likely ? 'warn' : 'good');
+    addMetric(metrics, 'Recommendations', confidence.recommendation ?? issues.filter((item) => item.confidence === 'recommendation').length, '');
+    addMetric(metrics, 'Passed', data.checksPassed ?? data.counts?.passed ?? 0, 'good');
 
-    renderIssues(Array.isArray(data.issues) ? data.issues : []);
+    renderIssues(issues);
 
+    const breakdownCard = $('#breakdownCard');
+    const reportGrid = $('#reportGrid');
+    if (breakdownCard) breakdownCard.hidden = isCore;
+    if (reportGrid) reportGrid.classList.toggle('core-report-grid', isCore);
     const breakdown = $('#breakdown');
     breakdown.replaceChildren();
-    data.signals.forEach((signal) => addSignal(breakdown, signal));
+    if (!isCore) (data.signals || []).forEach((signal) => addSignal(breakdown, signal));
     renderCoverage(data);
     renderEvidence(data);
     renderFlows(data);
+    if ($('#flowCard')) $('#flowCard').hidden = isCore;
+    if ($('#evidenceCard')) $('#evidenceCard').hidden = isCore && !(Array.isArray(data.evidence?.artifacts) && data.evidence.artifacts.length);
     progress.hidden = !scanIsRunning();
     report.hidden = false;
     if (!scanIsRunning()) report.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -882,14 +898,17 @@
       $('#scanEta').textContent = 'stopped';
     }
 
-    const phases = ['queued', 'discovering', 'flows', 'scanning', 'analyzing', 'saving'];
+    const coreProgress = progress.dataset.mode === 'core';
+    const phases = coreProgress ? ['queued', 'discovering', 'scanning', 'analyzing', 'saving'] : ['queued', 'discovering', 'flows', 'scanning', 'analyzing', 'saving'];
     const normalizedPhase = state.phase === 'starting' ? 'discovering' : state.phase;
     const terminalFailure = state.phase === 'failed' || state.phase === 'cancelled';
     const effectivePhase = state.phase === 'paused' ? (state.pausedFrom || 'scanning') : normalizedPhase;
     const currentIndex = state.phase === 'complete' ? phases.length : terminalFailure ? -1 : Math.max(0, phases.indexOf(effectivePhase));
-    $$('.scan-steps li').forEach((item, index) => {
-      item.classList.toggle('done', index < currentIndex || state.phase === 'complete');
-      item.classList.toggle('active', currentIndex >= 0 && index === currentIndex && state.phase !== 'complete');
+    $$('.scan-steps li').forEach((item) => {
+      const index = phases.indexOf(item.dataset.phase);
+      item.hidden = coreProgress && item.dataset.phase === 'flows';
+      item.classList.toggle('done', index >= 0 && (index < currentIndex || state.phase === 'complete'));
+      item.classList.toggle('active', index >= 0 && currentIndex >= 0 && index === currentIndex && state.phase !== 'complete');
     });
   }
 
@@ -900,10 +919,13 @@
     report.hidden = true;
     progress.hidden = false;
     $('#scanHost').textContent = url.hostname;
+    progress.dataset.mode = $('#scanMode')?.value || 'core';
+    const flowStep = $('.scan-steps li[data-phase="flows"]');
+    if (flowStep) flowStep.hidden = progress.dataset.mode === 'core';
     progressStartedAt = Date.now();
     syncScanButtons();
     applyProgress({ phase: 'queued', percent: 1, pagesScanned: 0, discoveredPages: 0, checksRun: 0, issuesFound: 0, elapsedMs: 0, estimatedRemainingMs: null });
-    $('#scanCurrent').textContent = `Preparing isolated Chromium session · ${($('#scanMode')?.value || 'standard').toUpperCase()} mode…`;
+    $('#scanCurrent').textContent = `Preparing isolated Chromium session · ${($('#scanMode')?.value || 'core').toUpperCase()} mode…`;
     progressTimer = setInterval(() => {
       if (activeScan?.paused) return;
       $('#scanElapsed').textContent = formatDuration(currentElapsedMs());
@@ -960,7 +982,7 @@
       const response = await fetch('/api/scan', {
         method: 'POST',
         headers: { 'content-type': 'application/json', accept: 'application/json' },
-        body: JSON.stringify({ url: url.href, scanId, mode: ($('#scanMode')?.value || 'standard') }),
+        body: JSON.stringify({ url: url.href, scanId, mode: ($('#scanMode')?.value || 'core') }),
         signal: controller.signal
       });
       const queued = await response.json().catch(() => ({}));
@@ -974,7 +996,7 @@
       try { localStorage.removeItem('bughuntActiveScan'); } catch {}
       renderReport(payload);
       loadHistory();
-      message.textContent = `Live ${payload.scanMode || 'standard'} scan complete. Results are automated and should be human-verified.`;
+      message.textContent = `Live ${payload.scanMode || 'core'} scan complete. Confirmed findings are high-signal; likely findings and recommendations still benefit from human verification.`;
       message.classList.remove('error');
     } catch (error) {
       clearInterval(progressPollTimer);
@@ -1061,12 +1083,11 @@
   $('#scanMode')?.addEventListener('change', () => {
     const mode = $('#scanMode').value;
     const help = {
-      quick: 'Quick: critical flows + up to 25 representative pages. Fastest feedback.',
-      standard: 'Standard: whole-site optimized QA with safe resource blocking and adaptive workers.',
-      deep: 'Deep: whole-site QA with site-wide trace and longer stabilization for maximum evidence.'
+      core: 'Core: fast, high-confidence checks for broken pages, runtime errors, forms, mobile failures, and essential security signals.',
+      deep: 'Deep QA: broader heuristics + adaptive user flows + screenshots, video, and Playwright replay traces.'
     };
     if (!scanIsRunning()) {
-      message.textContent = help[mode] || help.standard;
+      message.textContent = help[mode] || help.core;
       message.classList.remove('error');
     }
   });

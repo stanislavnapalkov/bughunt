@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#071018">
-  <meta name="description" content="BugHunt turns website quality checks into clear, replayable bug reports.">
+  <meta name="description" content="BugHunt finds high-confidence website errors fast, with deeper QA available when you need it.">
   <meta name="referrer" content="strict-origin-when-cross-origin">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; upgrade-insecure-requests">
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%23ff5a36'/%3E%3Cpath d='M20 26h24v18a12 12 0 0 1-24 0V26Zm5-8 7 8 7-8M14 34h6m24 0h6M16 48l7-3m25 3-7-3' fill='none' stroke='%23071018' stroke-width='5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
@@ -41,16 +41,15 @@
     <section class="hero" id="top" aria-labelledby="hero-title">
       <div class="eyebrow"><span></span> AI-assisted website QA</div>
       <h1 id="hero-title">See what’s <em>broken.</em><br>Fix what matters.</h1>
-      <p class="hero-copy">Paste a public URL. BugHunt turns technical checks into prioritized, developer-ready bug reports.</p>
+      <p class="hero-copy">Paste a public URL. BugHunt finds high-confidence website errors first — fast, clear, and actionable.</p>
 
       <form class="scan-form" id="scanForm" novalidate>
         <div class="scan-form-head">
           <label for="urlInput">Website URL</label>
           <label class="scan-mode-label" for="scanMode">Mode
             <select id="scanMode" name="mode" aria-label="Scan mode">
-              <option value="quick">Quick</option>
-              <option value="standard" selected>Standard</option>
-              <option value="deep">Deep</option>
+              <option value="core" selected>Core</option>
+              <option value="deep">Deep QA</option>
             </select>
           </label>
         </div>
@@ -59,11 +58,11 @@
           <input id="urlInput" name="url" type="url" inputmode="url" autocomplete="url" placeholder="https://yourwebsite.com" maxlength="2048" required>
           <button class="button button-primary" type="submit">Hunt bugs <span aria-hidden="true">→</span></button>
         </div>
-        <p class="field-message" id="urlMessage" aria-live="polite">Public pages only. BugHunt will open the page in an isolated browser session.</p>
+        <p class="field-message" id="urlMessage" aria-live="polite">Core is the fast default. Deep QA adds flows, replay traces, video, and broader heuristic checks.</p>
       </form>
 
       <div class="trust-row" aria-label="Scan categories">
-        <span>Performance</span><span>Accessibility</span><span>Mobile UX</span><span>Security headers</span>
+        <span>Broken pages</span><span>Runtime errors</span><span>Forms</span><span>Mobile failures</span>
       </div>
     </section>
 
@@ -94,7 +93,7 @@
           <button class="button button-stop" id="stopScan" type="button">Stop scan</button>
         </div>
         <ul class="scan-steps" aria-label="Scan progress">
-          <li class="active" data-phase="queued">Queued</li><li data-phase="discovering">Discovering pages</li><li data-phase="scanning">Scanning pages</li><li data-phase="flows">Testing flows</li><li data-phase="analyzing">Analyzing results</li><li data-phase="saving">Saving report</li>
+          <li class="active" data-phase="queued">Queued</li><li data-phase="discovering">Discovering pages</li><li data-phase="flows">Testing flows</li><li data-phase="scanning">Scanning pages</li><li data-phase="analyzing">Analyzing results</li><li data-phase="saving">Saving report</li>
         </ul>
       </div>
 
@@ -110,15 +109,15 @@
           </div>
         </div>
         <div class="metrics" id="metrics"></div>
-        <div class="report-grid">
+        <div class="report-grid" id="reportGrid">
           <article class="issues-card">
-            <div class="section-title"><div><p class="kicker">PRIORITY QUEUE</p><h3>Issues worth fixing</h3></div><div class="report-actions"><button class="icon-button" id="shareReport" type="button" aria-label="Copy shareable report link" title="Copy shareable link">↗</button><button class="icon-button" id="copyReport" type="button" aria-label="Copy report summary" title="Copy report">⧉</button></div></div>
+            <div class="section-title"><div><p class="kicker" id="issuesKicker">WHAT’S BROKEN</p><h3 id="issuesTitle">High-confidence findings</h3></div><div class="report-actions"><button class="icon-button" id="shareReport" type="button" aria-label="Copy shareable report link" title="Copy shareable link">↗</button><button class="icon-button" id="copyReport" type="button" aria-label="Copy report summary" title="Copy report">⧉</button></div></div>
             <div class="issue-overview"><p id="issueSummary">Findings are grouped by category and priority.</p><div><button class="text-button" id="expandIssues" type="button">Expand all</button><button class="text-button" id="collapseIssues" type="button">Collapse all</button></div></div>
             <div class="issue-groups" id="issues"></div>
           </article>
-          <aside class="breakdown-card">
-            <p class="kicker">QUALITY SIGNALS</p>
-            <h3>Score breakdown</h3>
+          <aside class="breakdown-card" id="breakdownCard">
+            <p class="kicker" id="breakdownKicker">QUALITY SIGNALS</p>
+            <h3 id="breakdownTitle">Score breakdown</h3>
             <div id="breakdown"></div>
             <button class="button button-secondary" type="button" id="newScan">Scan another site</button>
           </aside>
@@ -292,6 +291,6 @@
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
   <script src="./app.js" defer></script>
-<div id="buildBadge" class="build-badge" aria-label="BugHunt build version">Build v0.9.4</div>
+<div id="buildBadge" class="build-badge" aria-label="BugHunt build version">Build v0.9.5</div>
 </body>
 </html>

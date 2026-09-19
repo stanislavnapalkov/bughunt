@@ -3,6 +3,7 @@ import { runSafeFlows } from './flow-engine.mjs';
 import { assertPublicUrl } from './security.mjs';
 import { artifactUrl, ensureScanArtifactDir, listArtifacts } from './artifacts.mjs';
 import { join } from 'node:path';
+import { confidenceForCheck, confidenceWeight, isCoreCheck } from './check-policy.mjs';
 
 const severityWeight = { critical: 18, high: 10, medium: 5, low: 2 };
 const categories = ['PERFORMANCE', 'ACCESSIBILITY', 'MOBILE UX', 'SECURITY', 'RELIABILITY', 'SEO', 'FORMS', 'UX'];
@@ -52,8 +53,8 @@ export function browserStatus() {
   };
 }
 
-function issue(severity, category, title, detail, evidence, page, checkId) {
-  return { severity, category, title, detail, evidence: evidence || '', page, checkId };
+function issue(severity, category, title, detail, evidence, page, checkId, confidence = confidenceForCheck(checkId)) {
+  return { severity, category, title, detail, evidence: evidence || '', page, checkId, confidence };
 }
 
 function deduplicate(issues) {
@@ -69,7 +70,7 @@ function deduplicate(issues) {
 
 function scoreFor(issues, category) {
   const relevant = issues.filter((item) => item.category === category);
-  return Math.max(0, 100 - relevant.reduce((sum, item) => sum + severityWeight[item.severity], 0));
+  return Math.max(0, 100 - relevant.reduce((sum, item) => sum + severityWeight[item.severity] * (confidenceWeight[item.confidence] ?? 0.25), 0));
 }
 
 function optimizationBlockedUrl(url) {
@@ -85,7 +86,7 @@ function templateKey(url) {
   } catch { return String(url?.href || url || ''); }
 }
 
-async function inspectPage(page, target, timeout, scanMode = 'standard', repeatedTemplate = false) {
+async function inspectPage(page, target, timeout, scanMode = 'core', repeatedTemplate = false) {
   const pageIssues = [];
   const failedRequests = [];
   const consoleErrors = [];
@@ -96,10 +97,12 @@ async function inspectPage(page, target, timeout, scanMode = 'standard', repeate
   const checkResults = [];
 
   const check = (checkId, failed, severity, category, title, detail, evidence = '') => {
+    if (scanMode === 'core' && !isCoreCheck(checkId)) return;
+    const confidence = confidenceForCheck(checkId);
     checksRun += 1;
-    if (failed) pageIssues.push(issue(severity, category, title, detail, evidence, target.href, checkId));
+    if (failed) pageIssues.push(issue(severity, category, title, detail, evidence, target.href, checkId, confidence));
     else checksPassed += 1;
-    checkResults.push({ checkId, severity, category, title, detail, passed: !failed, page: target.href });
+    checkResults.push({ checkId, severity, category, title, detail, confidence, passed: !failed, page: target.href });
   };
 
   page.on('requestfailed', (request) => {
@@ -112,7 +115,7 @@ async function inspectPage(page, target, timeout, scanMode = 'standard', repeate
     if (res.status() >= 400) badResponses.push(`${res.status()} ${res.request().resourceType()} ${res.url()}`);
   });
 
-  await page.addInitScript(() => {
+  if (scanMode === 'deep') await page.addInitScript(() => {
     window.__bughuntVitals = { lcp: 0, cls: 0 };
     try {
       new PerformanceObserver((list) => {
@@ -132,7 +135,7 @@ async function inspectPage(page, target, timeout, scanMode = 'standard', repeate
   // Full network-idle waits are expensive and unreliable on modern sites with analytics,
   // long-polling and websocket traffic. Deep mode keeps a longer stabilization window;
   // Standard/Quick favor DOM readiness plus a short settle period.
-  const settleMs = scanMode === 'deep' ? 2200 : scanMode === 'quick' ? 180 : repeatedTemplate ? 220 : 450;
+  const settleMs = scanMode === 'deep' ? 2200 : repeatedTemplate ? 120 : 260;
   if (scanMode === 'deep') await page.waitForLoadState('networkidle', { timeout: Math.min(3500, timeout) }).catch(() => {});
   await page.waitForTimeout(settleMs);
   const finalUrl = new URL(page.url());
@@ -153,10 +156,10 @@ async function inspectPage(page, target, timeout, scanMode = 'standard', repeate
   const framingProtected = Boolean(headers['x-frame-options']) || /frame-ancestors\s/i.test(headers['content-security-policy'] || '');
   check('sec-framing', !framingProtected, 'medium', 'SECURITY', 'Clickjacking protection is missing', 'Use CSP frame-ancestors or X-Frame-Options to control framing.', 'No frame-ancestors directive or X-Frame-Options header');
 
-  const data = await page.evaluate(() => {
+  const data = await page.evaluate((coreMode) => {
     const visible = (element) => Boolean(element.offsetWidth || element.offsetHeight || element.getClientRects().length);
     const text = (node) => (node.textContent || '').replace(/\s+/g, ' ').trim();
-    const headings = [...document.querySelectorAll('h1,h2,h3,h4,h5,h6')].filter(visible).map((node) => Number(node.tagName[1]));
+    const headings = coreMode ? [] : [...document.querySelectorAll('h1,h2,h3,h4,h5,h6')].filter(visible).map((node) => Number(node.tagName[1]));
     let headingSkips = 0;
     for (let index = 1; index < headings.length; index += 1) if (headings[index] - headings[index - 1] > 1) headingSkips += 1;
 
@@ -166,7 +169,7 @@ async function inspectPage(page, target, timeout, scanMode = 'standard', repeate
       return Boolean(idLabel || control.closest('label') || control.getAttribute('aria-label') || control.getAttribute('aria-labelledby') || (control.tagName === 'BUTTON' && text(control)) || (control.tagName === 'INPUT' && ['submit', 'button', 'reset'].includes(control.type) && control.value));
     };
     const unlabeled = controls.filter((control) => !named(control)).length;
-    const smallTargets = [...document.querySelectorAll('a[href],button,input:not([type="hidden"]),select,textarea,[role="button"]')].filter(visible).filter((control) => {
+    const smallTargets = coreMode ? 0 : [...document.querySelectorAll('a[href],button,input:not([type="hidden"]),select,textarea,[role="button"]')].filter(visible).filter((control) => {
       const rect = control.getBoundingClientRect();
       return rect.width > 0 && rect.height > 0 && (rect.width < 44 || rect.height < 44);
     }).length;
@@ -220,7 +223,7 @@ async function inspectPage(page, target, timeout, scanMode = 'standard', repeate
       return rect.top > innerHeight * 1.5 && img.loading !== 'lazy';
     }).length;
 
-    const fixedObstructions = [...document.querySelectorAll('body *')].filter(visible).filter((node) => {
+    const fixedObstructions = coreMode ? 0 : [...document.querySelectorAll('body *')].filter(visible).filter((node) => {
       const style = getComputedStyle(node);
       if (!['fixed', 'sticky'].includes(style.position)) return false;
       const rect = node.getBoundingClientRect();
@@ -283,7 +286,7 @@ async function inspectPage(page, target, timeout, scanMode = 'standard', repeate
       skipLink,
       vitals: window.__bughuntVitals || { lcp: 0, cls: 0 }
     };
-  });
+  }, scanMode === 'core');
 
   // Accessibility
   check('a11y-title', !data.title, 'medium', 'ACCESSIBILITY', 'Page title is missing', 'Give every page a concise, unique title.', 'document.title is empty');
@@ -480,18 +483,19 @@ export async function scanWebsite(rawUrl, options = {}) {
   const activeElapsedMs = () => Date.now() - started - (pause?.pausedDurationMs?.() || 0);
   throwIfAborted();
   const firstUrl = await assertPublicUrl(rawUrl);
-  const scanMode = ['quick', 'standard', 'deep'].includes(String(options.scanMode || '').toLowerCase()) ? String(options.scanMode).toLowerCase() : 'standard';
+  const requestedMode = String(options.scanMode || '').toLowerCase();
+  const scanMode = requestedMode === 'deep' ? 'deep' : 'core';
   const requestedMaxPages = Number(options.maxPages);
-  const modePageDefault = scanMode === 'quick' ? 25 : 250;
+  const modePageDefault = scanMode === 'core' ? 100 : 250;
   const maxPages = Math.max(1, Math.min(Number.isFinite(requestedMaxPages) && requestedMaxPages > 0 ? Math.floor(requestedMaxPages) : modePageDefault, 1000));
   const timeout = Math.max(5000, Math.min(Number(options.timeout) || 25000, 45000));
   const requestedConcurrency = Number(options.concurrency);
-  const modeConcurrency = scanMode === 'deep' ? 2 : scanMode === 'quick' ? 4 : 3;
+  const modeConcurrency = scanMode === 'deep' ? 2 : 5;
   const concurrencyMax = Math.max(1, Math.min(Number.isFinite(requestedConcurrency) && requestedConcurrency > 0 ? Math.floor(requestedConcurrency) : modeConcurrency, 6));
-  let concurrency = scanMode === 'deep' ? Math.min(2, concurrencyMax) : Math.min(2, concurrencyMax);
+  let concurrency = scanMode === 'deep' ? Math.min(2, concurrencyMax) : Math.min(3, concurrencyMax);
   const requestedTimeBudget = Number(options.timeBudgetMs);
   const timeBudgetMs = Number.isFinite(requestedTimeBudget) && requestedTimeBudget >= 60_000 ? Math.floor(requestedTimeBudget) : 20 * 60_000;
-  const flowReserveMs = Math.min(180_000, Math.max(60_000, Math.floor(timeBudgetMs * 0.15)));
+  const flowReserveMs = scanMode === 'deep' ? Math.min(180_000, Math.max(60_000, Math.floor(timeBudgetMs * 0.15))) : 0;
   const crawlDeadlineMs = Math.max(60_000, timeBudgetMs - flowReserveMs);
   const onProgress = typeof options.onProgress === 'function' ? options.onProgress : () => {};
   const emitProgress = (payload) => {
@@ -506,7 +510,7 @@ export async function scanWebsite(rawUrl, options = {}) {
     deviceScaleFactor: 2,
     isMobile: true,
     hasTouch: true,
-    userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1 BugHunt/0.9.4'
+    userAgent: 'Mozilla/5.0 (Linux; Android 14; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Mobile Safari/537.36 BugHunt/0.9.5'
   };
   try {
     context = await browser.newContext(contextOptions);
@@ -551,28 +555,34 @@ export async function scanWebsite(rawUrl, options = {}) {
   let timeBudgetReached = false;
   const buildReport = (partial = false) => {
     const issues = deduplicate(allIssues);
-    const rawPenalty = issues.reduce((sum, item) => sum + severityWeight[item.severity], 0);
+    const rawPenalty = issues.reduce((sum, item) => sum + severityWeight[item.severity] * (confidenceWeight[item.confidence] ?? 0.25), 0);
     const normalizedPenalty = Math.min(100, Math.round(rawPenalty / Math.max(1, pagesCompleted)));
     const score = Math.max(0, 100 - normalizedPenalty);
     const counts = { critical: 0, major: 0, minor: 0, passed: checksPassed };
+    const confidenceCounts = { confirmed: 0, likely: 0, recommendation: 0, manualReview: 0, passed: checksPassed };
     for (const item of issues) {
+      item.confidence ||= confidenceForCheck(item.checkId);
       if (item.severity === 'critical') counts.critical += 1;
       else if (item.severity === 'high' || item.severity === 'medium') counts.major += 1;
       else counts.minor += 1;
+      if (item.confidence === 'confirmed') confidenceCounts.confirmed += 1;
+      else if (item.confidence === 'likely') confidenceCounts.likely += 1;
+      else if (item.confidence === 'recommendation') confidenceCounts.recommendation += 1;
+      else confidenceCounts.manualReview += 1;
     }
     return {
       scanId, target: firstUrl.href,
-      browser: `Chromium · mobile emulation · adaptive ${concurrencyMax} worker max`,
+      browser: `Chromium · 390×844 mobile viewport · adaptive ${concurrencyMax} worker max`,
       scanMode,
       environment: options.environment || { browser: 'Chromium', viewport: { width: 390, height: 844 } },
       startedAt: new Date(started).toISOString(), completedAt: partial ? null : new Date().toISOString(),
       durationMs: activeElapsedMs(), pausedDurationMs: pause?.pausedDurationMs?.() || 0,
       pagesScanned: pagesCompleted, discoveredPages: queued.size, pageLimit: maxPages,
       crawlComplete: !partial && queue.length === 0 && !stopReason, stopReason: stopReason || null, timeBudgetMs,
-      checksRun, checksPassed, score, counts,
+      checksRun, checksPassed, score, counts, confidenceCounts,
       signals: categories.map((category) => ({ key: category.toLowerCase().replaceAll(' ', '_'), label: category.replace(/\b\w/g, (char) => char.toUpperCase()), score: scoreFor(issues, category) })),
       issues, testCatalog: buildTestCatalog(allChecks), pages: [...pageMetrics], userFlows: [...userFlows],
-      evidence: { capture: 'Playwright', trace: artifactUrl(scanId, 'flow-trace.zip'), artifacts: [] },
+      evidence: { capture: 'Playwright', trace: scanMode === 'deep' ? artifactUrl(scanId, 'flow-trace.zip') : null, artifacts: [] },
       partial, persisted: partial ? false : undefined
     };
   };
@@ -591,39 +601,44 @@ export async function scanWebsite(rawUrl, options = {}) {
   }
   emitProgress({ phase: 'scanning', percent: 6, pagesScanned: 0, discoveredPages: queued.size, checksRun: 0, issuesFound: 0, currentUrl: firstUrl.href });
 
-  // Prioritize the v0.8.x user-flow checks before a potentially large site crawl.
-  // This guarantees useful Flow QA results even when a large site reaches its scan budget.
-  await waitIfPaused();
-  throwIfAborted();
-  emitProgress({ phase: 'flows', percent: 6, pagesScanned: 0, discoveredPages: queued.size, checksRun, issuesFound: allIssues.length, currentUrl: firstUrl.href, estimatedRemainingMs: null });
-  let flowContext;
-  try {
-    flowContext = await browser.newContext({ ...contextOptions, recordVideo: { dir: artifactDir, size: { width: 390, height: 844 } } });
-    await flowContext.tracing.start({ screenshots: true, snapshots: true, sources: false }).catch(() => {});
-    const flowResult = await runSafeFlows({
-      context: flowContext, startUrl: firstUrl.href, timeout, signal, waitIfPaused,
-      onProgress: (state) => emitProgress({
-        ...state, pagesScanned: pagesCompleted, discoveredPages: queued.size,
-        checksRun, issuesFound: allIssues.length
-      })
-    });
-    userFlows = flowResult.flows;
-    allIssues.push(...flowResult.issues);
-    allChecks.push(...flowResult.checks);
-    checksRun += flowResult.checksRun;
-    checksPassed += flowResult.checksPassed;
-    emitSnapshot();
-  } catch (error) {
+  // Deep QA runs adaptive user journeys and captures video/trace. Core deliberately skips
+  // flows so the default answer arrives quickly and only reports high-confidence signals.
+  if (scanMode === 'deep') {
+    // Prioritize the v0.8.x user-flow checks before a potentially large site crawl.
+    // This guarantees useful Flow QA results even when a large site reaches its scan budget.
+    await waitIfPaused();
     throwIfAborted();
-    allIssues.push(issue('medium', 'RELIABILITY', 'Flow QA engine could not finish', 'BugHunt could not complete the safe user-flow pass.', String(error?.message || error).slice(0, 300), firstUrl.href, 'rel-flow-engine-failure'));
-  } finally {
-    if (flowContext) {
-      await flowContext.tracing.stop({ path: join(artifactDir, 'flow-trace.zip') }).catch(() => {});
-      await flowContext.close().catch(() => {});
+    emitProgress({ phase: 'flows', percent: 6, pagesScanned: 0, discoveredPages: queued.size, checksRun, issuesFound: allIssues.length, currentUrl: firstUrl.href, estimatedRemainingMs: null });
+    let flowContext;
+    try {
+      flowContext = await browser.newContext({ ...contextOptions, recordVideo: { dir: artifactDir, size: { width: 390, height: 844 } } });
+      await flowContext.tracing.start({ screenshots: true, snapshots: true, sources: false }).catch(() => {});
+      const flowResult = await runSafeFlows({
+        context: flowContext, startUrl: firstUrl.href, timeout, signal, waitIfPaused,
+        onProgress: (state) => emitProgress({
+          ...state, pagesScanned: pagesCompleted, discoveredPages: queued.size,
+          checksRun, issuesFound: allIssues.length
+        })
+      });
+      userFlows = flowResult.flows;
+      allIssues.push(...flowResult.issues);
+      allChecks.push(...flowResult.checks);
+      checksRun += flowResult.checksRun;
+      checksPassed += flowResult.checksPassed;
+      emitSnapshot();
+    } catch (error) {
+      throwIfAborted();
+      allIssues.push(issue('medium', 'RELIABILITY', 'Flow QA engine could not finish', 'BugHunt could not complete the safe user-flow pass.', String(error?.message || error).slice(0, 300), firstUrl.href, 'rel-flow-engine-failure'));
+    } finally {
+      if (flowContext) {
+        await flowContext.tracing.stop({ path: join(artifactDir, 'flow-trace.zip') }).catch(() => {});
+        await flowContext.close().catch(() => {});
+      }
     }
+
   }
 
-  emitProgress({ phase: 'scanning', percent: 20, pagesScanned: 0, discoveredPages: queued.size, checksRun, issuesFound: allIssues.length, currentUrl: firstUrl.href, estimatedRemainingMs: null });
+  emitProgress({ phase: 'scanning', percent: scanMode === 'deep' ? 20 : 6, pagesScanned: 0, discoveredPages: queued.size, checksRun, issuesFound: allIssues.length, currentUrl: firstUrl.href, estimatedRemainingMs: null });
 
   // ETA must be based on crawl time only. Startup, sitemap discovery and Flow QA can
   // take minutes and made the first-page estimate wildly pessimistic. Wait for a
@@ -651,7 +666,7 @@ export async function scanWebsite(rawUrl, options = {}) {
       });
       const result = await Promise.race([inspection, hardTimeout]);
       const slug = Buffer.from(crawlKey(current)).toString('base64url').slice(0, 36);
-      const screenshotWorthy = result.issues?.some((item) => scanMode !== 'quick' || ['critical', 'high'].includes(item.severity));
+      const screenshotWorthy = result.issues?.some((item) => scanMode === 'deep' || (item.confidence === 'confirmed' && ['critical', 'high'].includes(item.severity)));
       if (screenshotWorthy) {
         const screenshotName = `page-${slug}.png`;
         await page.screenshot({ path: join(artifactDir, screenshotName), fullPage: true }).catch(() => {});
@@ -733,12 +748,14 @@ export async function scanWebsite(rawUrl, options = {}) {
           const message = error instanceof Error ? error.message : 'Unknown page scan error';
           allIssues.push(issue('critical', 'RELIABILITY', 'Page could not be scanned', 'The automated browser could not complete navigation.', message.slice(0, 300), current.href, 'rel-scan-failure'));
           checksRun += 1;
-          allChecks.push({ checkId: 'rel-scan-failure', severity: 'critical', category: 'RELIABILITY', title: 'Page could not be scanned', detail: 'The automated browser could not complete navigation.', passed: false, page: current.href });
+          allChecks.push({ checkId: 'rel-scan-failure', severity: 'critical', category: 'RELIABILITY', title: 'Page could not be scanned', detail: 'The automated browser could not complete navigation.', confidence: 'confirmed', passed: false, page: current.href });
         }
         pagesCompleted += 1;
         const knownTotal = Math.min(maxPages, Math.max(pagesCompleted, queued.size));
         const progressRatio = knownTotal ? pagesCompleted / knownTotal : 0;
-        const percent = Math.max(20, Math.min(94, Math.round(20 + progressRatio * 74)));
+        const progressBase = scanMode === 'deep' ? 20 : 6;
+        const progressSpan = scanMode === 'deep' ? 74 : 88;
+        const percent = Math.max(progressBase, Math.min(94, Math.round(progressBase + progressRatio * progressSpan)));
         const elapsedMs = activeElapsedMs();
         const crawlElapsedMs = Math.max(0, elapsedMs - crawlStartedActiveMs);
         const remainingPages = Math.max(0, knownTotal - pagesCompleted);

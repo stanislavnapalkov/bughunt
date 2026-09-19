@@ -28,10 +28,12 @@ const configuredScanBudget = Number(process.env.BUGHUNT_SCAN_TIME_BUDGET_MS || M
 const scanTimeBudgetMs = Number.isFinite(configuredScanBudget) && configuredScanBudget >= 60_000 ? Math.min(Math.floor(configuredScanBudget), Math.max(60_000, scanTimeoutMs - 30_000)) : Math.max(60_000, scanTimeoutMs - 120_000);
 const configuredPageConcurrency = Number(process.env.BUGHUNT_PAGE_CONCURRENCY || 2);
 const pageConcurrency = Number.isFinite(configuredPageConcurrency) && configuredPageConcurrency > 0 ? Math.min(Math.floor(configuredPageConcurrency), 6) : 2;
+const configuredCoreBudget = Number(process.env.BUGHUNT_CORE_TIME_BUDGET_MS || 10 * 60_000);
+const coreTimeBudgetMs = Number.isFinite(configuredCoreBudget) && configuredCoreBudget >= 120_000 ? Math.min(Math.floor(configuredCoreBudget), scanTimeBudgetMs) : Math.min(10 * 60_000, scanTimeBudgetMs);
 const allowedOrigins = (process.env.ALLOWED_ORIGINS || '').split(',').map((value) => value.trim()).filter(Boolean);
 const apiToken = process.env.API_TOKEN || '';
 const appBaseUrl = (process.env.APP_BASE_URL || '').trim().replace(/\/$/, '');
-const appVersion = '0.9.4';
+const appVersion = '0.9.5';
 const workerId = crypto.randomUUID();
 const requests = new Map();
 const authRequests = new Map();
@@ -107,7 +109,7 @@ async function processScanJob(job) {
     });
     let watchdog;
     const scanTask = scanWebsite(target.href, {
-      maxPages: job.maxPages ?? maxPages, timeout, scanId, environment, concurrency: job.pageConcurrency ?? pageConcurrency, timeBudgetMs: scanTimeBudgetMs, scanMode: job.scanMode || 'standard',
+      maxPages: job.maxPages ?? maxPages, timeout, scanId, environment, concurrency: job.pageConcurrency ?? pageConcurrency, timeBudgetMs: job.timeBudgetMs ?? scanTimeBudgetMs, scanMode: job.scanMode || 'core',
       signal: controller.signal,
       pause,
       onSnapshot: (snapshot) => { job.partialReport = snapshot; },
@@ -181,8 +183,13 @@ async function recoverPendingJobs() {
     if (scanJobs.has(stored.scanId)) continue;
     try {
       const target = await assertPublicUrl(stored.sourceUrl);
+      const recoveredMode = stored.environment?.scanMode === 'deep' ? 'deep' : 'core';
       const job = {
         ...stored, target, controller: new AbortController(), pause: createPauseControl(),
+        scanMode: recoveredMode,
+        maxPages: Number(stored.environment?.pageLimit) || (recoveredMode === 'core' ? Math.min(maxPages, 100) : maxPages),
+        pageConcurrency: Number(stored.environment?.pageConcurrency) || (recoveredMode === 'core' ? Math.min(5, Math.max(pageConcurrency, 4)) : Math.min(pageConcurrency, 2)),
+        timeBudgetMs: Number(stored.environment?.timeBudgetMs) || (recoveredMode === 'core' ? coreTimeBudgetMs : scanTimeBudgetMs),
         lastProgress: null, partialReport: null, recovered: true
       };
       scanJobs.set(job.scanId, job);
@@ -291,7 +298,7 @@ const server = createServer(async (request, response) => {
     response.writeHead(204, { ...securityHeaders, 'access-control-allow-origin': origin, 'access-control-allow-methods': 'POST, OPTIONS', 'access-control-allow-headers': 'content-type, authorization', vary: 'origin' });
     return response.end();
   }
-  if (request.method === 'GET' && requestUrl.pathname === '/health') return sendJson(response, 200, { status: 'ok', version: appVersion, activeScans, queuedScans: scanQueue.length, maxConcurrentScans, pageConcurrency, scanTimeoutMs, scanTimeBudgetMs, queueBackend: databaseStatus() === 'connected' ? 'postgresql' : 'memory', browser: browserStatus(), database: databaseStatus() });
+  if (request.method === 'GET' && requestUrl.pathname === '/health') return sendJson(response, 200, { status: 'ok', version: appVersion, activeScans, queuedScans: scanQueue.length, maxConcurrentScans, pageConcurrency, scanTimeoutMs, scanTimeBudgetMs, coreTimeBudgetMs, queueBackend: databaseStatus() === 'connected' ? 'postgresql' : 'memory', browser: browserStatus(), database: databaseStatus() });
 
   if (request.method === 'GET' && requestUrl.pathname === '/api/auth/session') {
     if (!originAllowed) return sendJson(response, 403, { error: 'Origin is not allowed.' });
@@ -633,21 +640,24 @@ const server = createServer(async (request, response) => {
       const body = await readJson(request);
       if (typeof body.url !== 'string' || body.url.length > 2048) return sendJson(response, 400, { error: 'A valid URL is required.' }, origin);
       const target = await assertPublicUrl(body.url);
-      const scanMode = ['quick', 'standard', 'deep'].includes(String(body.mode || '').toLowerCase()) ? String(body.mode).toLowerCase() : 'standard';
-      const modePageLimit = scanMode === 'quick' ? Math.min(maxPages, 25) : maxPages;
-      const modeConcurrency = scanMode === 'deep' ? Math.min(pageConcurrency, 2) : scanMode === 'quick' ? Math.min(4, Math.max(pageConcurrency, 3)) : Math.min(3, Math.max(pageConcurrency, 2));
+      const requestedMode = String(body.mode || '').toLowerCase();
+      const scanMode = requestedMode === 'deep' ? 'deep' : 'core';
+      const modePageLimit = scanMode === 'core' ? Math.min(maxPages, 100) : maxPages;
+      const modeConcurrency = scanMode === 'deep' ? Math.min(pageConcurrency, 2) : Math.min(5, Math.max(pageConcurrency, 4));
+      const modeTimeBudgetMs = scanMode === 'core' ? coreTimeBudgetMs : scanTimeBudgetMs;
       actor = await resolveActor(request);
       const requestedScanId = typeof body.scanId === 'string' && /^[0-9a-f-]{36}$/i.test(body.scanId) ? body.scanId : '';
       scanId = requestedScanId || crypto.randomUUID();
       if (scanProgress.has(scanId) || scanQueue.some((job) => job.scanId === scanId)) return sendJson(response, 409, { error: 'That scan is already running.' }, origin, { 'set-cookie': actor.cookies });
       const environment = {
-        crawlerVersion: '0.9.4',
+        crawlerVersion: '0.9.5',
         browser: 'Chromium via Playwright 1.63.0',
         viewport: { width: 390, height: 844, deviceScaleFactor: 2, mobile: true },
-        flowMode: 'public-read-only',
+        flowMode: scanMode === 'deep' ? 'public-read-only' : 'disabled-core',
         scanMode,
         pageConcurrency: modeConcurrency,
         pageLimit: modePageLimit,
+        timeBudgetMs: modeTimeBudgetMs,
         maxConcurrentScans,
         node: process.version,
         platform: process.platform
@@ -664,7 +674,7 @@ const server = createServer(async (request, response) => {
         phase: 'queued', percent: 1, targetHost: target.hostname, queuePosition, queuedScans: scanQueue.length + 1,
         activeScans, maxConcurrentScans, pagesScanned: 0, discoveredPages: 0, checksRun: 0, issuesFound: 0
       });
-      const job = { scanId, target, environment, scanContext, userId: actor.userId, controller: new AbortController(), pause: createPauseControl(), lastProgress: null, partialReport: null, scanMode, maxPages: modePageLimit, pageConcurrency: modeConcurrency };
+      const job = { scanId, target, environment, scanContext, userId: actor.userId, controller: new AbortController(), pause: createPauseControl(), lastProgress: null, partialReport: null, scanMode, maxPages: modePageLimit, pageConcurrency: modeConcurrency, timeBudgetMs: modeTimeBudgetMs };
       scanJobs.set(scanId, job);
       scanOwners.set(scanId, actor.userId);
       scanQueue.push(job);
