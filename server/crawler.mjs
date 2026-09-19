@@ -1,6 +1,8 @@
 import { chromium } from 'playwright';
 import { runSafeFlows } from './flow-engine.mjs';
 import { assertPublicUrl } from './security.mjs';
+import { artifactUrl, ensureScanArtifactDir, listArtifacts } from './artifacts.mjs';
+import { join } from 'node:path';
 
 const severityWeight = { critical: 18, high: 10, medium: 5, low: 2 };
 const categories = ['PERFORMANCE', 'ACCESSIBILITY', 'MOBILE UX', 'SECURITY', 'RELIABILITY', 'SEO', 'FORMS', 'UX'];
@@ -342,7 +344,8 @@ async function inspectPage(page, target, timeout) {
     httpStatus: response?.status() || null,
     checksRun,
     checksPassed,
-    checks: checkResults
+    checks: checkResults,
+    diagnostics: { consoleErrors: consoleErrors.slice(0, 50), pageErrors: pageErrors.slice(0, 50), failedRequests: failedRequests.slice(0, 50), badResponses: badResponses.slice(0, 50) }
   };
 }
 
@@ -472,12 +475,14 @@ export async function scanWebsite(rawUrl, options = {}) {
   };
   let browser = await getBrowser();
   let context;
+  const scanId = options.scanId || crypto.randomUUID();
+  const artifactDir = await ensureScanArtifactDir(scanId);
   const contextOptions = {
     viewport: { width: 390, height: 844 },
     deviceScaleFactor: 2,
     isMobile: true,
     hasTouch: true,
-    userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1 BugHunt/0.8.4'
+    userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1 BugHunt/0.9.0'
   };
   try {
     context = await browser.newContext(contextOptions);
@@ -488,6 +493,7 @@ export async function scanWebsite(rawUrl, options = {}) {
     browser = await getBrowser();
     context = await browser.newContext(contextOptions);
   }
+  await context.tracing.start({ screenshots: true, snapshots: true, sources: false }).catch(() => {});
   const closeOnAbort = () => { void context?.close().catch(() => {}); };
   signal?.addEventListener('abort', closeOnAbort, { once: true });
   throwIfAborted();
@@ -515,7 +521,7 @@ export async function scanWebsite(rawUrl, options = {}) {
       else counts.minor += 1;
     }
     return {
-      scanId: options.scanId || crypto.randomUUID(), target: firstUrl.href,
+      scanId, target: firstUrl.href,
       browser: `Chromium · mobile emulation · ${concurrency} workers`,
       environment: options.environment || { browser: 'Chromium', viewport: { width: 390, height: 844 } },
       startedAt: new Date(started).toISOString(), completedAt: partial ? null : new Date().toISOString(),
@@ -525,6 +531,7 @@ export async function scanWebsite(rawUrl, options = {}) {
       checksRun, checksPassed, score, counts,
       signals: categories.map((category) => ({ key: category.toLowerCase().replaceAll(' ', '_'), label: category.replace(/\b\w/g, (char) => char.toUpperCase()), score: scoreFor(issues, category) })),
       issues, testCatalog: buildTestCatalog(allChecks), pages: [...pageMetrics], userFlows: [...userFlows],
+      evidence: { capture: 'Playwright', trace: artifactUrl(scanId, 'flow-trace.zip'), artifacts: [] },
       partial, persisted: partial ? false : undefined
     };
   };
@@ -548,9 +555,12 @@ export async function scanWebsite(rawUrl, options = {}) {
   await waitIfPaused();
   throwIfAborted();
   emitProgress({ phase: 'flows', percent: 6, pagesScanned: 0, discoveredPages: queued.size, checksRun, issuesFound: allIssues.length, currentUrl: firstUrl.href, estimatedRemainingMs: null });
+  let flowContext;
   try {
+    flowContext = await browser.newContext({ ...contextOptions, recordVideo: { dir: artifactDir, size: { width: 390, height: 844 } } });
+    await flowContext.tracing.start({ screenshots: true, snapshots: true, sources: false }).catch(() => {});
     const flowResult = await runSafeFlows({
-      context, startUrl: firstUrl.href, timeout, signal, waitIfPaused,
+      context: flowContext, startUrl: firstUrl.href, timeout, signal, waitIfPaused,
       onProgress: (state) => emitProgress({
         ...state, pagesScanned: pagesCompleted, discoveredPages: queued.size,
         checksRun, issuesFound: allIssues.length
@@ -565,6 +575,11 @@ export async function scanWebsite(rawUrl, options = {}) {
   } catch (error) {
     throwIfAborted();
     allIssues.push(issue('medium', 'RELIABILITY', 'Flow QA engine could not finish', 'BugHunt could not complete the safe user-flow pass.', String(error?.message || error).slice(0, 300), firstUrl.href, 'rel-flow-engine-failure'));
+  } finally {
+    if (flowContext) {
+      await flowContext.tracing.stop({ path: join(artifactDir, 'flow-trace.zip') }).catch(() => {});
+      await flowContext.close().catch(() => {});
+    }
   }
 
   const inspectOne = async (current) => {
@@ -579,7 +594,20 @@ export async function scanWebsite(rawUrl, options = {}) {
         timer = setTimeout(() => reject(new Error(`Page scan exceeded ${Math.round((timeout + 7500) / 1000)} seconds`)), timeout + 7500);
       });
       const result = await Promise.race([inspection, hardTimeout]);
-      return { current, result };
+      const slug = Buffer.from(crawlKey(current)).toString('base64url').slice(0, 36);
+      if (result.issues?.length) {
+        const screenshotName = `page-${slug}.png`;
+        await page.screenshot({ path: join(artifactDir, screenshotName), fullPage: true }).catch(() => {});
+        const screenshot = artifactUrl(scanId, screenshotName);
+        result.issues = result.issues.map((item) => ({ ...item, screenshot }));
+      }
+      result.networkEvidence = {
+        consoleErrors: result.diagnostics?.consoleErrors || [],
+        pageErrors: result.diagnostics?.pageErrors || [],
+        failedRequests: result.diagnostics?.failedRequests || [],
+        badResponses: result.diagnostics?.badResponses || []
+      };
+      return { current, result, pageVideo: page.video() };
     } catch (error) {
       throwIfAborted();
       return { current, error };
@@ -618,7 +646,7 @@ export async function scanWebsite(rawUrl, options = {}) {
           checksRun += result.checksRun;
           checksPassed += result.checksPassed;
           allChecks.push(...result.checks);
-          pageMetrics.push({ url: current.href, finalUrl: result.finalUrl, httpStatus: result.httpStatus, checksRun: result.checksRun, checksPassed: result.checksPassed, ...result.metrics });
+          pageMetrics.push({ url: current.href, finalUrl: result.finalUrl, httpStatus: result.httpStatus, checksRun: result.checksRun, checksPassed: result.checksPassed, diagnostics: result.networkEvidence, ...result.metrics });
           for (const href of result.links) {
             try {
               const candidate = new URL(href, current);
@@ -656,13 +684,16 @@ export async function scanWebsite(rawUrl, options = {}) {
     if (!stopReason && queue.length && visited.size >= maxPages) stopReason = 'page_limit';
   } finally {
     signal?.removeEventListener('abort', closeOnAbort);
+    await context.tracing.stop({ path: join(artifactDir, 'site-trace.zip') }).catch(() => {});
     await context.close().catch(() => {});
   }
 
   throwIfAborted();
   await waitIfPaused();
   emitProgress({ phase: 'analyzing', percent: 96, pagesScanned: pagesCompleted, discoveredPages: queued.size, pageLimit: maxPages, checksRun, issuesFound: allIssues.length, currentUrl: '' });
-  return buildReport(false);
+  const report = buildReport(false);
+  report.evidence.artifacts = await listArtifacts(scanId);
+  return report;
 }
 
 export async function closeBrowser() {

@@ -217,7 +217,7 @@ Fixed a runtime ReferenceError in the scan queue environment payload (`maxConcur
 - Product/cart discovery is semantic and URL-aware, with manual/not-applicable fallback when a site does not expose the required public controls.
 
 
-## v0.8.4 — graceful scan budgets
+## v0.9.0 — graceful scan budgets
 
 - Flow QA runs before the large site crawl, so Home → Search → Product → Cart evidence is not lost on large sites.
 - A scan now stops scheduling new pages before the hard worker timeout and saves the completed results instead of failing the whole scan.
@@ -226,6 +226,11 @@ Fixed a runtime ReferenceError in the scan queue environment payload (`maxConcur
 - `/health` exposes both values.
 
 
-## v0.8.4 Adaptive Flow QA
+## v0.9.0 Adaptive Flow QA
 
 BugHunt now profiles the public product before selecting a specialized flow instead of assuming every site is e-commerce. Education sites use a safe `Home → Courses → Search/Filter → Course → Enroll entry` journey. E-commerce/marketplace sites continue to use `Home → Search → Product → Cart`. SaaS/content/generic sites retain navigation, search, and mobile checks without reporting a missing cart as a defect. The report records the detected site type and confidence.
+
+
+## v0.9 — Evidence & Replay
+
+BugHunt now records Playwright tracing (DOM snapshots + screenshots), per-page video, screenshot evidence for pages with findings, and bounded console/network diagnostics. Artifacts are exposed only through the authenticated/shared report route. The default artifact directory is local and ephemeral; production should move this adapter to S3 or Cloudflare R2 before relying on long-term Replay retention.

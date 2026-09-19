@@ -442,6 +442,13 @@
       issueBlock('Automated check', item.checkId || item.category, true),
       issueBlock('Recommended verification', verificationGuidance[item.category] || verificationGuidance.UX)
     );
+    if (item.screenshot) {
+      const proof = document.createElement('a');
+      proof.className = 'evidence-link';
+      proof.href = item.screenshot + (activeShareToken ? `?share=${encodeURIComponent(activeShareToken)}` : '');
+      proof.target = '_blank'; proof.rel = 'noopener'; proof.textContent = 'Open screenshot evidence ↗';
+      grid.append(proof);
+    }
     const stepsBlock = document.createElement('div');
     stepsBlock.className = 'issue-block';
     const stepsTitle = document.createElement('span');
@@ -614,6 +621,36 @@
     }
   }
 
+  function renderEvidence(data) {
+    const summary = $('#evidenceSummary');
+    const list = $('#evidenceList');
+    if (!summary || !list) return;
+    summary.replaceChildren(); list.replaceChildren();
+    const artifacts = Array.isArray(data.evidence?.artifacts) ? data.evidence.artifacts : [];
+    const counts = artifacts.reduce((acc, item) => { acc[item.kind] = (acc[item.kind] || 0) + 1; return acc; }, {});
+    ['screenshot','video','trace'].forEach((kind) => {
+      if (!counts[kind]) return;
+      const badge = document.createElement('span');
+      badge.textContent = `${counts[kind]} ${kind}${counts[kind] === 1 ? '' : 's'}`;
+      summary.append(badge);
+    });
+    if (!artifacts.length) {
+      const p = document.createElement('p'); p.className = 'coverage-empty';
+      p.textContent = 'No replay artifacts were captured for this report.'; list.append(p); return;
+    }
+    artifacts.forEach((artifact) => {
+      const row = document.createElement('article'); row.className = 'evidence-row';
+      const copy = document.createElement('div');
+      const title = document.createElement('strong'); title.textContent = artifact.name;
+      const meta = document.createElement('span'); meta.textContent = `${artifact.kind} · ${Math.max(1, Math.round((artifact.bytes || 0) / 1024))} KB`;
+      copy.append(title, meta);
+      const link = document.createElement('a'); link.className = 'button button-secondary'; link.target = '_blank'; link.rel = 'noopener';
+      link.textContent = artifact.kind === 'trace' ? 'Open Replay trace' : artifact.kind === 'video' ? 'Play video' : 'Open screenshot';
+      link.href = artifact.url + (activeShareToken ? `?share=${encodeURIComponent(activeShareToken)}` : '');
+      row.append(copy, link); list.append(row);
+    });
+  }
+
   function renderFlows(data) {
     const flows = Array.isArray(data.userFlows) ? data.userFlows : [];
     const summary = $('#flowSummary');
@@ -730,6 +767,7 @@
     breakdown.replaceChildren();
     data.signals.forEach((signal) => addSignal(breakdown, signal));
     renderCoverage(data);
+    renderEvidence(data);
     renderFlows(data);
     progress.hidden = !scanIsRunning();
     report.hidden = false;

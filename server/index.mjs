@@ -9,6 +9,7 @@ import { accountDeletionStatus, authenticationStatus, changePassword, clearAuthC
 import { resolveIdentity } from './identity.mjs';
 import { createPauseControl } from './pause-control.mjs';
 import { assertPublicUrl, isAllowedOrigin } from './security.mjs';
+import { openArtifact } from './artifacts.mjs';
 
 const root = fileURLToPath(new URL('../dist/', import.meta.url));
 const port = Number(process.env.PORT || 3000);
@@ -30,7 +31,7 @@ const pageConcurrency = Number.isFinite(configuredPageConcurrency) && configured
 const allowedOrigins = (process.env.ALLOWED_ORIGINS || '').split(',').map((value) => value.trim()).filter(Boolean);
 const apiToken = process.env.API_TOKEN || '';
 const appBaseUrl = (process.env.APP_BASE_URL || '').trim().replace(/\/$/, '');
-const appVersion = '0.8.4';
+const appVersion = '0.9.0';
 const workerId = crypto.randomUUID();
 const requests = new Map();
 const authRequests = new Map();
@@ -580,6 +581,28 @@ const server = createServer(async (request, response) => {
     }
   }
 
+
+  const artifactMatch = requestUrl.pathname.match(/^\/api\/reports\/([0-9a-f-]{36})\/artifacts\/([^/]+)$/i);
+  if ((request.method === 'GET' || request.method === 'HEAD') && artifactMatch) {
+    if (!originAllowed) return sendJson(response, 403, { error: 'Origin is not allowed.' });
+    if (databaseStatus() !== 'connected') return sendJson(response, 503, { error: 'Report storage is unavailable.' }, origin);
+    try {
+      const actor = await resolveActor(request);
+      const allowed = await getReport(artifactMatch[1], actor.userId, requestUrl.searchParams.get('share') || '');
+      if (!allowed) return sendJson(response, 404, { error: 'Artifact not found.' }, origin, { 'set-cookie': actor.cookies });
+      const artifact = await openArtifact(artifactMatch[1], decodeURIComponent(artifactMatch[2]));
+      if (!artifact) return sendJson(response, 404, { error: 'Artifact not found.' }, origin, { 'set-cookie': actor.cookies });
+      const ext = extname(artifact.name).toLowerCase();
+      const artifactTypes = { '.png':'image/png', '.jpg':'image/jpeg', '.jpeg':'image/jpeg', '.webp':'image/webp', '.webm':'video/webm', '.zip':'application/zip' };
+      response.writeHead(200, { ...securityHeaders, 'content-type': artifactTypes[ext] || 'application/octet-stream', 'content-length': artifact.size, 'cache-control':'private, max-age=300', 'content-disposition': `inline; filename="${artifact.name}"`, 'set-cookie': actor.cookies });
+      if (request.method === 'HEAD') return response.end();
+      artifact.stream().pipe(response);
+      return;
+    } catch {
+      return sendJson(response, 503, { error: 'Artifact is temporarily unavailable.' }, origin);
+    }
+  }
+
   const shareMatch = requestUrl.pathname.match(/^\/api\/reports\/([0-9a-f-]{36})\/share$/i);
   if ((request.method === 'POST' || request.method === 'DELETE') && shareMatch) {
     if (!sameOriginJsonMutation(request, requestUrl, originAllowed)) return sendJson(response, 403, { error: 'Request is not allowed.' });
@@ -615,7 +638,7 @@ const server = createServer(async (request, response) => {
       scanId = requestedScanId || crypto.randomUUID();
       if (scanProgress.has(scanId) || scanQueue.some((job) => job.scanId === scanId)) return sendJson(response, 409, { error: 'That scan is already running.' }, origin, { 'set-cookie': actor.cookies });
       const environment = {
-        crawlerVersion: '0.8.4',
+        crawlerVersion: '0.9.0',
         browser: 'Chromium via Playwright 1.63.0',
         viewport: { width: 390, height: 844, deviceScaleFactor: 2, mobile: true },
         flowMode: 'public-read-only',
