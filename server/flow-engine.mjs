@@ -116,7 +116,7 @@ async function runEducationJourney({ page, startUrl, timeout, signal, waitIfPaus
 
   try {
     abort(); await waitIfPaused();
-    onProgress({ phase: 'flows', percent: 96, currentUrl: startUrl, flow: flow.name, siteType: 'education' });
+    onProgress({ phase: 'flows', percent: 16, currentUrl: startUrl, flow: flow.name, siteType: 'education', flowStep: 'Education journey' });
     const home = await page.goto(startUrl, { waitUntil: 'domcontentloaded', timeout });
     await page.waitForLoadState('networkidle', { timeout: Math.min(5000, timeout) }).catch(() => {});
     const homeOk = Boolean(home) && home.status() < 400 && new URL(page.url()).origin === origin;
@@ -227,7 +227,7 @@ async function runCommerceJourney({ page, startUrl, timeout, signal, waitIfPause
   try {
     throwIfAborted();
     await waitIfPaused();
-    onProgress({ phase: 'flows', percent: 96, currentUrl: startUrl, flow: flow.name });
+    onProgress({ phase: 'flows', percent: 16, currentUrl: startUrl, flow: flow.name, flowStep: 'Commerce journey' });
     const homeResponse = await page.goto(startUrl, { waitUntil: 'domcontentloaded', timeout });
     await page.waitForLoadState('networkidle', { timeout: Math.min(5000, timeout) }).catch(() => {});
     const homePassed = Boolean(homeResponse) && homeResponse.status() < 400 && new URL(page.url()).origin === origin;
@@ -421,7 +421,7 @@ export async function runSafeFlows({ context, startUrl, timeout, signal, waitIfP
   try {
     throwIfAborted();
     await waitIfPaused();
-    onProgress({ phase: 'flows', percent: 95, currentUrl: startUrl });
+    onProgress({ phase: 'flows', percent: 8, currentUrl: startUrl, flowStep: 'Public navigation' });
 
     const navigation = makeFlow('public-navigation', 'Public navigation', 'Opens the home page and follows a same-origin content destination without submitting data.');
     try {
@@ -482,6 +482,7 @@ export async function runSafeFlows({ context, startUrl, timeout, signal, waitIfP
       issues.push({ severity: 'high', category: 'UX', title: 'Public navigation flow failed', detail: step.expected, evidence: step.actual, page: startUrl, checkId: 'flow-home-load' });
     }
     flows.push(navigation);
+    onProgress({ phase: 'flows', percent: 10, currentUrl: page.url() || startUrl, flowStep: 'Mobile navigation' });
 
     await waitIfPaused();
     throwIfAborted();
@@ -513,6 +514,7 @@ export async function runSafeFlows({ context, startUrl, timeout, signal, waitIfP
       addStep(mobileMenu, { name: 'Detect mobile menu', action: 'Look for an accessible menu control.', expected: 'A menu control is present when navigation is collapsed.', actual: 'No visible mobile menu button was detected; the site may use always-visible navigation.', evidence: '', status: 'not_applicable', url: page.url() });
     }
     flows.push(mobileMenu);
+    onProgress({ phase: 'flows', percent: 12, currentUrl: page.url() || startUrl, flowStep: 'Site search' });
 
     await waitIfPaused();
     throwIfAborted();
@@ -562,6 +564,7 @@ export async function runSafeFlows({ context, startUrl, timeout, signal, waitIfP
       addStep(search, { name: 'Detect search', action: 'Look for a visible search input.', expected: 'Search is detected when the product offers it.', actual: 'No visible search field was detected on the public home page.', evidence: '', status: 'not_applicable', url: page.url() });
     }
     flows.push(search);
+    onProgress({ phase: 'flows', percent: 14, currentUrl: page.url() || startUrl, flowStep: 'Detecting site type' });
 
     await waitIfPaused();
     throwIfAborted();
@@ -579,6 +582,7 @@ export async function runSafeFlows({ context, startUrl, timeout, signal, waitIfP
     });
     flows.push(profileFlow);
 
+    onProgress({ phase: 'flows', percent: 16, currentUrl: page.url() || startUrl, flowStep: `Adaptive ${siteProfile.type} journey`, siteType: siteProfile.type });
     if (siteProfile.type === 'education') {
       const educationFlow = await runEducationJourney({ page, startUrl, timeout, signal, waitIfPaused, onProgress, recordCheck, issues, profile: siteProfile });
       flows.push(educationFlow);
@@ -595,6 +599,7 @@ export async function runSafeFlows({ context, startUrl, timeout, signal, waitIfP
       flows.push(adaptive);
     }
 
+    onProgress({ phase: 'flows', percent: 19, currentUrl: page.url() || startUrl, flowStep: 'Protected-action review', siteType: siteProfile.type });
     await page.goto(startUrl, { waitUntil: 'domcontentloaded', timeout }).catch(() => null);
     const protectedActions = makeFlow('protected-actions', 'State-changing flows', 'Identifies sensitive actions but deliberately does not execute them in public read-only mode.');
     const actionSummary = await page.evaluate(() => {
@@ -619,6 +624,7 @@ export async function runSafeFlows({ context, startUrl, timeout, signal, waitIfP
     });
     flows.push(protectedActions);
 
+    onProgress({ phase: 'flows', percent: 20, currentUrl: startUrl, flowStep: 'Flow QA complete', siteType: siteProfile.type });
     return { flows, issues, checks, checksRun, checksPassed };
   } finally {
     await page.close().catch(() => {});

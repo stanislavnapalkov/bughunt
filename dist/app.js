@@ -749,7 +749,7 @@
     const regression = data.regression && !data.regression.baseline
       ? ` · score ${data.regression.scoreDelta >= 0 ? '+' : ''}${data.regression.scoreDelta} · ${data.regression.newIssues} new / ${data.regression.resolvedIssues} resolved`
       : '';
-    $('#reportMeta').textContent = `${interim ? 'Interim results — not saved · ' : ''}${data.pagesScanned} page${data.pagesScanned === 1 ? '' : 's'} · ${data.checksRun ?? '—'} checks · ${(data.durationMs / 1000).toFixed(1)}s · ${data.browser}${regression}`;
+    $('#reportMeta').textContent = `${interim ? 'Interim results — not saved · ' : ''}${String(data.scanMode || 'standard').toUpperCase()} · ${data.pagesScanned} page${data.pagesScanned === 1 ? '' : 's'} · ${data.checksRun ?? '—'} checks · ${(data.durationMs / 1000).toFixed(1)}s · ${data.browser}${regression}`;
     $('#scoreValue').textContent = data.score;
     $('#scoreRing').style.setProperty('--score-angle', `${data.score}%`);
     $('#scoreRing').setAttribute('aria-label', `Quality score ${data.score} out of 100`);
@@ -782,6 +782,38 @@
     return `${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`;
   }
 
+  const metricAnimation = new Map();
+
+  function animateInteger(selector, target) {
+    const node = $(selector);
+    if (!node) return;
+    const next = Math.max(0, Math.round(Number(target) || 0));
+    const current = Number(String(node.textContent || '').replace(/[^0-9.-]/g, '')) || 0;
+    const existing = metricAnimation.get(selector);
+    if (existing) cancelAnimationFrame(existing);
+    if (current === next || window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      node.textContent = String(next);
+      metricAnimation.delete(selector);
+      return;
+    }
+    const started = performance.now();
+    const duration = 320;
+    const step = (now) => {
+      const t = Math.min(1, (now - started) / duration);
+      const eased = 1 - Math.pow(1 - t, 3);
+      node.textContent = String(Math.round(current + (next - current) * eased));
+      if (t < 1) metricAnimation.set(selector, requestAnimationFrame(step));
+      else metricAnimation.delete(selector);
+    };
+    metricAnimation.set(selector, requestAnimationFrame(step));
+  }
+
+  function currentElapsedMs() {
+    if (!progressStartedAt) return 0;
+    const livePause = activeScan?.paused && activeScan.pauseStartedAt ? Date.now() - activeScan.pauseStartedAt : 0;
+    return Math.max(0, Date.now() - progressStartedAt - (activeScan?.totalPausedMs || 0) - livePause);
+  }
+
   function progressStageLabel(phase) {
     return ({ queued: 'Queued', starting: 'Starting browser for', discovering: 'Discovering pages on', scanning: 'Scanning', flows: 'Testing safe user flows on', paused: 'Paused', analyzing: 'Analyzing', saving: 'Saving report for', cancelling: 'Stopping scan for', cancelled: 'Scan stopped for', complete: 'Completed', failed: 'Scan failed for' })[phase] || 'Inspecting';
   }
@@ -800,10 +832,22 @@
     const scanned = Number(state.pagesScanned) || 0;
     const discovered = Number(state.discoveredPages) || 0;
     $('#scanPages').textContent = discovered ? `${scanned} / ${discovered}` : `${scanned} / discovering`;
-    $('#scanChecks').textContent = String(Number(state.checksRun) || 0);
-    $('#scanIssues').textContent = String(Number(state.issuesFound) || 0);
-    $('#scanElapsed').textContent = formatDuration(Number(state.elapsedMs) || (Date.now() - progressStartedAt));
-    $('#scanEta').textContent = Number.isFinite(state.estimatedRemainingMs) ? (state.estimatedRemainingMs <= 0 ? '00:00' : `~${formatDuration(state.estimatedRemainingMs)}`) : 'calculating';
+    animateInteger('#scanChecks', state.checksRun);
+    animateInteger('#scanIssues', state.issuesFound);
+    // Elapsed is a local monotonic clock. Server progress events must never reset it
+    // backwards or make it jump simply because a poll arrived late.
+    if (state.phase === 'complete' && Number.isFinite(Number(state.elapsedMs))) {
+      $('#scanElapsed').textContent = formatDuration(Math.max(currentElapsedMs(), Number(state.elapsedMs)));
+    } else {
+      $('#scanElapsed').textContent = formatDuration(currentElapsedMs());
+    }
+    $('#scanEta').textContent = Number.isFinite(state.estimatedRemainingMs)
+      ? (state.estimatedRemainingMs <= 0
+        ? '00:00'
+        : `${state.etaLimitedByBudget ? '≤' : '~'}${formatDuration(state.estimatedRemainingMs)}${state.etaLimitedByBudget ? ' budget' : ''}`)
+      : (state.phase === 'scanning' && Number(state.pagesScanned || 0) > 0
+        ? `sampling ${Math.min(Number(state.pagesScanned || 0), Number(state.etaSamplePages || 4))}/${Number(state.etaSamplePages || 4)}`
+        : 'calculating');
     if (state.phase === 'queued') {
       const position = Number(state.queuePosition) || 1;
       const active = Number(state.activeScans) || 0;
@@ -816,6 +860,14 @@
     } else if (state.phase === 'paused') {
       $('#scanCurrent').textContent = 'Paused at a safe checkpoint. Resume when you are ready.';
       $('#scanEta').textContent = 'paused';
+    } else if (state.phase === 'flows') {
+      const flowLabel = state.flowStep || state.flow || 'Safe user-flow checks';
+      let path = '';
+      if (state.currentUrl) {
+        try { const current = new URL(state.currentUrl); path = ` · ${current.pathname}${current.search}`; } catch {}
+      }
+      $('#scanCurrent').textContent = `Flow QA: ${flowLabel}${path}`;
+      $('#scanEta').textContent = 'flow testing';
     } else if (state.currentUrl) {
       try {
         const current = new URL(state.currentUrl);
@@ -830,7 +882,7 @@
       $('#scanEta').textContent = 'stopped';
     }
 
-    const phases = ['queued', 'discovering', 'scanning', 'flows', 'analyzing', 'saving'];
+    const phases = ['queued', 'discovering', 'flows', 'scanning', 'analyzing', 'saving'];
     const normalizedPhase = state.phase === 'starting' ? 'discovering' : state.phase;
     const terminalFailure = state.phase === 'failed' || state.phase === 'cancelled';
     const effectivePhase = state.phase === 'paused' ? (state.pausedFrom || 'scanning') : normalizedPhase;
@@ -851,10 +903,10 @@
     progressStartedAt = Date.now();
     syncScanButtons();
     applyProgress({ phase: 'queued', percent: 1, pagesScanned: 0, discoveredPages: 0, checksRun: 0, issuesFound: 0, elapsedMs: 0, estimatedRemainingMs: null });
-    $('#scanCurrent').textContent = 'Preparing isolated Chromium session…';
+    $('#scanCurrent').textContent = `Preparing isolated Chromium session · ${($('#scanMode')?.value || 'standard').toUpperCase()} mode…`;
     progressTimer = setInterval(() => {
       if (activeScan?.paused) return;
-      $('#scanElapsed').textContent = formatDuration(Date.now() - progressStartedAt - (activeScan?.totalPausedMs || 0));
+      $('#scanElapsed').textContent = formatDuration(currentElapsedMs());
     }, 1000);
   }
 
@@ -908,7 +960,7 @@
       const response = await fetch('/api/scan', {
         method: 'POST',
         headers: { 'content-type': 'application/json', accept: 'application/json' },
-        body: JSON.stringify({ url: url.href, scanId }),
+        body: JSON.stringify({ url: url.href, scanId, mode: ($('#scanMode')?.value || 'standard') }),
         signal: controller.signal
       });
       const queued = await response.json().catch(() => ({}));
@@ -922,7 +974,7 @@
       try { localStorage.removeItem('bughuntActiveScan'); } catch {}
       renderReport(payload);
       loadHistory();
-      message.textContent = 'Live scan complete. Results are automated and should be human-verified.';
+      message.textContent = `Live ${payload.scanMode || 'standard'} scan complete. Results are automated and should be human-verified.`;
       message.classList.remove('error');
     } catch (error) {
       clearInterval(progressPollTimer);
@@ -1005,6 +1057,19 @@
       return false;
     }
   }
+
+  $('#scanMode')?.addEventListener('change', () => {
+    const mode = $('#scanMode').value;
+    const help = {
+      quick: 'Quick: critical flows + up to 25 representative pages. Fastest feedback.',
+      standard: 'Standard: whole-site optimized QA with safe resource blocking and adaptive workers.',
+      deep: 'Deep: whole-site QA with site-wide trace and longer stabilization for maximum evidence.'
+    };
+    if (!scanIsRunning()) {
+      message.textContent = help[mode] || help.standard;
+      message.classList.remove('error');
+    }
+  });
 
   $('#pauseScan').addEventListener('click', async () => {
     if (!scanIsRunning() || activeScan.changingPause || activeScan.stopping) return;

@@ -44,7 +44,16 @@
       <p class="hero-copy">Paste a public URL. BugHunt turns technical checks into prioritized, developer-ready bug reports.</p>
 
       <form class="scan-form" id="scanForm" novalidate>
-        <label for="urlInput">Website URL</label>
+        <div class="scan-form-head">
+          <label for="urlInput">Website URL</label>
+          <label class="scan-mode-label" for="scanMode">Mode
+            <select id="scanMode" name="mode" aria-label="Scan mode">
+              <option value="quick">Quick</option>
+              <option value="standard" selected>Standard</option>
+              <option value="deep">Deep</option>
+            </select>
+          </label>
+        </div>
         <div class="url-control">
           <span aria-hidden="true">↗</span>
           <input id="urlInput" name="url" type="url" inputmode="url" autocomplete="url" placeholder="https://yourwebsite.com" maxlength="2048" required>
@@ -283,6 +292,6 @@
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
   <script src="./app.js" defer></script>
-<div id="buildBadge" class="build-badge" aria-label="BugHunt build version">Build v0.9.0</div>
+<div id="buildBadge" class="build-badge" aria-label="BugHunt build version">Build v0.9.4</div>
 </body>
 </html>

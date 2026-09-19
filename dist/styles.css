@@ -55,6 +55,12 @@ h1 { max-width: 16ch; margin: 1.1rem auto 1.5rem; font-size: clamp(3.35rem, 8.5v
 h1 em { color: var(--accent); font-style: normal; }
 .hero-copy { max-width: 39rem; color: var(--muted); font-size: clamp(1rem, 2vw, 1.2rem); }
 .scan-form { width: min(51rem, 100%); margin-top: 1.6rem; text-align: left; }
+.scan-form-head { display:flex; align-items:end; justify-content:space-between; gap:1rem; margin-bottom:.5rem; }
+.scan-form-head > label:first-child { margin:0; font-size:.78rem; color:var(--muted); font-weight:700; }
+.scan-mode-label { display:flex; align-items:center; gap:.55rem; color:var(--muted); font-size:.72rem; font-weight:700; }
+.scan-mode-label select { border:1px solid #40515d; border-radius:.65rem; background:#10212b; color:var(--text); padding:.38rem .58rem; font:inherit; font-weight:750; }
+.scan-mode-label select:focus-visible { outline:2px solid var(--lime); outline-offset:2px; }
+
 .scan-form > label { display: block; margin-bottom: .5rem; font-size: .78rem; color: var(--muted); font-weight: 700; }
 .url-control { display: flex; align-items: center; gap: .75rem; padding: .5rem; border: 1px solid #40515d; border-radius: 1rem; background: #f6f8f7; box-shadow: var(--shadow); }
 .url-control > span { color: #5c6870; padding-left: .65rem; }

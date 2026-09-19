@@ -72,7 +72,20 @@ function scoreFor(issues, category) {
   return Math.max(0, 100 - relevant.reduce((sum, item) => sum + severityWeight[item.severity], 0));
 }
 
-async function inspectPage(page, target, timeout) {
+function optimizationBlockedUrl(url) {
+  return /(?:doubleclick|googletagmanager|google-analytics|segment\.io|hotjar|clarity\.ms|facebook\.net)/i.test(url || '');
+}
+
+function templateKey(url) {
+  try {
+    return new URL(url.href || url).pathname
+      .replace(/[0-9a-f]{8}-[0-9a-f-]{27,}/ig, ':uuid')
+      .replace(/\b\d{2,}\b/g, ':id')
+      .replace(/\/[0-9a-z_-]{24,}(?=\/|$)/ig, '/:slug');
+  } catch { return String(url?.href || url || ''); }
+}
+
+async function inspectPage(page, target, timeout, scanMode = 'standard', repeatedTemplate = false) {
   const pageIssues = [];
   const failedRequests = [];
   const consoleErrors = [];
@@ -89,7 +102,10 @@ async function inspectPage(page, target, timeout) {
     checkResults.push({ checkId, severity, category, title, detail, passed: !failed, page: target.href });
   };
 
-  page.on('requestfailed', (request) => failedRequests.push(`${request.method()} ${request.url()} — ${request.failure()?.errorText || 'failed'}`));
+  page.on('requestfailed', (request) => {
+    if (scanMode !== 'deep' && (request.resourceType() === 'media' || optimizationBlockedUrl(request.url()))) return;
+    failedRequests.push(`${request.method()} ${request.url()} — ${request.failure()?.errorText || 'failed'}`);
+  });
   page.on('console', (entry) => { if (entry.type() === 'error') consoleErrors.push(entry.text()); });
   page.on('pageerror', (error) => pageErrors.push(error.message));
   page.on('response', (res) => {
@@ -113,8 +129,12 @@ async function inspectPage(page, target, timeout) {
   });
 
   const response = await page.goto(target.href, { waitUntil: 'domcontentloaded', timeout });
-  await page.waitForLoadState('networkidle', { timeout: Math.min(5000, timeout) }).catch(() => {});
-  await page.waitForTimeout(250);
+  // Full network-idle waits are expensive and unreliable on modern sites with analytics,
+  // long-polling and websocket traffic. Deep mode keeps a longer stabilization window;
+  // Standard/Quick favor DOM readiness plus a short settle period.
+  const settleMs = scanMode === 'deep' ? 2200 : scanMode === 'quick' ? 180 : repeatedTemplate ? 220 : 450;
+  if (scanMode === 'deep') await page.waitForLoadState('networkidle', { timeout: Math.min(3500, timeout) }).catch(() => {});
+  await page.waitForTimeout(settleMs);
   const finalUrl = new URL(page.url());
 
   check('rel-cross-origin-redirect', finalUrl.origin !== target.origin, 'medium', 'RELIABILITY', 'Page redirects to another origin', 'Confirm the cross-domain redirect is intentional and preserves user trust.', finalUrl.origin);
@@ -460,11 +480,15 @@ export async function scanWebsite(rawUrl, options = {}) {
   const activeElapsedMs = () => Date.now() - started - (pause?.pausedDurationMs?.() || 0);
   throwIfAborted();
   const firstUrl = await assertPublicUrl(rawUrl);
+  const scanMode = ['quick', 'standard', 'deep'].includes(String(options.scanMode || '').toLowerCase()) ? String(options.scanMode).toLowerCase() : 'standard';
   const requestedMaxPages = Number(options.maxPages);
-  const maxPages = Math.max(1, Math.min(Number.isFinite(requestedMaxPages) && requestedMaxPages > 0 ? Math.floor(requestedMaxPages) : 250, 1000));
+  const modePageDefault = scanMode === 'quick' ? 25 : 250;
+  const maxPages = Math.max(1, Math.min(Number.isFinite(requestedMaxPages) && requestedMaxPages > 0 ? Math.floor(requestedMaxPages) : modePageDefault, 1000));
   const timeout = Math.max(5000, Math.min(Number(options.timeout) || 25000, 45000));
   const requestedConcurrency = Number(options.concurrency);
-  const concurrency = Math.max(1, Math.min(Number.isFinite(requestedConcurrency) && requestedConcurrency > 0 ? Math.floor(requestedConcurrency) : 4, 6));
+  const modeConcurrency = scanMode === 'deep' ? 2 : scanMode === 'quick' ? 4 : 3;
+  const concurrencyMax = Math.max(1, Math.min(Number.isFinite(requestedConcurrency) && requestedConcurrency > 0 ? Math.floor(requestedConcurrency) : modeConcurrency, 6));
+  let concurrency = scanMode === 'deep' ? Math.min(2, concurrencyMax) : Math.min(2, concurrencyMax);
   const requestedTimeBudget = Number(options.timeBudgetMs);
   const timeBudgetMs = Number.isFinite(requestedTimeBudget) && requestedTimeBudget >= 60_000 ? Math.floor(requestedTimeBudget) : 20 * 60_000;
   const flowReserveMs = Math.min(180_000, Math.max(60_000, Math.floor(timeBudgetMs * 0.15)));
@@ -482,7 +506,7 @@ export async function scanWebsite(rawUrl, options = {}) {
     deviceScaleFactor: 2,
     isMobile: true,
     hasTouch: true,
-    userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1 BugHunt/0.9.0'
+    userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1 BugHunt/0.9.4'
   };
   try {
     context = await browser.newContext(contextOptions);
@@ -493,7 +517,23 @@ export async function scanWebsite(rawUrl, options = {}) {
     browser = await getBrowser();
     context = await browser.newContext(contextOptions);
   }
-  await context.tracing.start({ screenshots: true, snapshots: true, sources: false }).catch(() => {});
+  // Site-wide trace is expensive. Keep it for Deep scans; Flow QA still records its own replay trace.
+  const siteTraceEnabled = scanMode === 'deep';
+  if (siteTraceEnabled) await context.tracing.start({ screenshots: true, snapshots: true, sources: false }).catch(() => {});
+
+  // Skip resources that do not contribute to our DOM/interaction assertions. This substantially
+  // reduces bandwidth and render time without hiding images used by accessibility/layout checks.
+  if (scanMode !== 'deep') {
+    await context.route('**/*', async (route) => {
+      const request = route.request();
+      const type = request.resourceType();
+      const url = request.url();
+      if (type === 'media' || optimizationBlockedUrl(url)) {
+        return route.abort().catch(() => {});
+      }
+      return route.continue().catch(() => {});
+    }).catch(() => {});
+  }
   const closeOnAbort = () => { void context?.close().catch(() => {}); };
   signal?.addEventListener('abort', closeOnAbort, { once: true });
   throwIfAborted();
@@ -522,7 +562,8 @@ export async function scanWebsite(rawUrl, options = {}) {
     }
     return {
       scanId, target: firstUrl.href,
-      browser: `Chromium · mobile emulation · ${concurrency} workers`,
+      browser: `Chromium · mobile emulation · adaptive ${concurrencyMax} worker max`,
+      scanMode,
       environment: options.environment || { browser: 'Chromium', viewport: { width: 390, height: 844 } },
       startedAt: new Date(started).toISOString(), completedAt: partial ? null : new Date().toISOString(),
       durationMs: activeElapsedMs(), pausedDurationMs: pause?.pausedDurationMs?.() || 0,
@@ -548,7 +589,7 @@ export async function scanWebsite(rawUrl, options = {}) {
     const key = crawlKey(candidate);
     if (!queued.has(key)) { queued.add(key); queue.push(candidate); }
   }
-  emitProgress({ phase: 'scanning', percent: 8, pagesScanned: 0, discoveredPages: queued.size, checksRun: 0, issuesFound: 0, currentUrl: firstUrl.href });
+  emitProgress({ phase: 'scanning', percent: 6, pagesScanned: 0, discoveredPages: queued.size, checksRun: 0, issuesFound: 0, currentUrl: firstUrl.href });
 
   // Prioritize the v0.8.x user-flow checks before a potentially large site crawl.
   // This guarantees useful Flow QA results even when a large site reaches its scan budget.
@@ -582,20 +623,36 @@ export async function scanWebsite(rawUrl, options = {}) {
     }
   }
 
+  emitProgress({ phase: 'scanning', percent: 20, pagesScanned: 0, discoveredPages: queued.size, checksRun, issuesFound: allIssues.length, currentUrl: firstUrl.href, estimatedRemainingMs: null });
+
+  // ETA must be based on crawl time only. Startup, sitemap discovery and Flow QA can
+  // take minutes and made the first-page estimate wildly pessimistic. Wait for a
+  // useful sample before exposing ETA, then cap it at the scan's remaining budget.
+  const crawlStartedActiveMs = activeElapsedMs();
+  const etaSamplePages = Math.max(4, concurrency * 2);
+  const throughputSamples = [];
+  let previousBatchCompletedAt = crawlStartedActiveMs;
+  let previousBatchPages = 0;
+  const templateCounts = new Map();
+
   const inspectOne = async (current) => {
     await waitIfPaused();
     throwIfAborted();
     const page = await context.newPage();
     let timer;
     try {
-      const inspection = inspectPage(page, current, timeout);
+      const key = templateKey(current);
+      const priorTemplateCount = templateCounts.get(key) || 0;
+      templateCounts.set(key, priorTemplateCount + 1);
+      const inspection = inspectPage(page, current, timeout, scanMode, priorTemplateCount > 0);
       inspection.catch(() => {});
       const hardTimeout = new Promise((_, reject) => {
         timer = setTimeout(() => reject(new Error(`Page scan exceeded ${Math.round((timeout + 7500) / 1000)} seconds`)), timeout + 7500);
       });
       const result = await Promise.race([inspection, hardTimeout]);
       const slug = Buffer.from(crawlKey(current)).toString('base64url').slice(0, 36);
-      if (result.issues?.length) {
+      const screenshotWorthy = result.issues?.some((item) => scanMode !== 'quick' || ['critical', 'high'].includes(item.severity));
+      if (screenshotWorthy) {
         const screenshotName = `page-${slug}.png`;
         await page.screenshot({ path: join(artifactDir, screenshotName), fullPage: true }).catch(() => {});
         const screenshot = artifactUrl(scanId, screenshotName);
@@ -638,6 +695,19 @@ export async function scanWebsite(rawUrl, options = {}) {
 
       const results = await Promise.all(batch.map(inspectOne));
       throwIfAborted();
+      const batchFinishedAt = activeElapsedMs();
+      const batchDuration = Math.max(1, batchFinishedAt - previousBatchCompletedAt);
+      const batchPages = Math.max(1, batch.length);
+      throughputSamples.push(batchDuration / batchPages);
+      while (throughputSamples.length > 8) throughputSamples.shift();
+      previousBatchCompletedAt = batchFinishedAt;
+      previousBatchPages += batchPages;
+      const batchErrors = results.filter((entry) => entry.error).length;
+      const batchPerPage = batchDuration / batchPages;
+      if (scanMode !== 'deep') {
+        if (batchErrors === 0 && batchPerPage < 4500 && concurrency < concurrencyMax) concurrency += 1;
+        else if ((batchErrors / batchPages > 0.25 || batchPerPage > 12000) && concurrency > 1) concurrency -= 1;
+      }
       for (const entry of results) {
         throwIfAborted();
         const { current, result, error } = entry;
@@ -668,14 +738,26 @@ export async function scanWebsite(rawUrl, options = {}) {
         pagesCompleted += 1;
         const knownTotal = Math.min(maxPages, Math.max(pagesCompleted, queued.size));
         const progressRatio = knownTotal ? pagesCompleted / knownTotal : 0;
-        const percent = Math.max(8, Math.min(94, Math.round(8 + progressRatio * 86)));
+        const percent = Math.max(20, Math.min(94, Math.round(20 + progressRatio * 74)));
         const elapsedMs = activeElapsedMs();
-        const avgPerPage = pagesCompleted ? elapsedMs / pagesCompleted : 0;
-        const estimatedRemainingMs = avgPerPage ? Math.max(0, Math.round(avgPerPage * Math.max(0, knownTotal - pagesCompleted))) : null;
+        const crawlElapsedMs = Math.max(0, elapsedMs - crawlStartedActiveMs);
+        const remainingPages = Math.max(0, knownTotal - pagesCompleted);
+        const recentSamples = throughputSamples.slice(-6).sort((a, b) => a - b);
+        const recentPerPage = recentSamples.length
+          ? recentSamples[Math.floor(recentSamples.length / 2)]
+          : (pagesCompleted ? crawlElapsedMs / pagesCompleted : 0);
+        const rawEtaMs = pagesCompleted >= etaSamplePages && recentPerPage
+          ? Math.max(0, Math.round(recentPerPage * remainingPages))
+          : null;
+        const remainingBudgetMs = Math.max(0, crawlDeadlineMs - elapsedMs);
+        const etaLimitedByBudget = Number.isFinite(rawEtaMs) && rawEtaMs > remainingBudgetMs;
+        const estimatedRemainingMs = Number.isFinite(rawEtaMs)
+          ? Math.min(rawEtaMs, remainingBudgetMs)
+          : null;
         emitProgress({
           phase: 'scanning', percent, pagesScanned: pagesCompleted, discoveredPages: queued.size,
           pageLimit: maxPages, checksRun, issuesFound: allIssues.length, currentUrl: current.href,
-          estimatedRemainingMs, concurrency
+          estimatedRemainingMs, etaLimitedByBudget, etaSamplePages, concurrency, scanMode
         });
       }
       emitSnapshot();
@@ -684,7 +766,7 @@ export async function scanWebsite(rawUrl, options = {}) {
     if (!stopReason && queue.length && visited.size >= maxPages) stopReason = 'page_limit';
   } finally {
     signal?.removeEventListener('abort', closeOnAbort);
-    await context.tracing.stop({ path: join(artifactDir, 'site-trace.zip') }).catch(() => {});
+    if (siteTraceEnabled) await context.tracing.stop({ path: join(artifactDir, 'site-trace.zip') }).catch(() => {});
     await context.close().catch(() => {});
   }
 

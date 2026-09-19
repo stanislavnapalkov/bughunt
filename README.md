@@ -1,3 +1,24 @@
+# BugHunt v0.9.4 — Performance Engine
+
+This release focuses on making scans materially faster without turning Standard mode into a shallow smoke check.
+
+## Scan modes
+
+- **Quick** — safe flows plus up to 25 representative pages, higher adaptive concurrency, failure-focused screenshots.
+- **Standard** — full site crawl up to the configured page limit, adaptive 2→3 workers by default, short DOM stabilization, blocks media and common analytics/tracker requests, keeps image/font/layout checks intact.
+- **Deep** — conservative concurrency, longer stabilization, no resource blocking, site-wide Playwright trace in addition to Flow QA evidence.
+
+## Performance changes
+
+- Adaptive page concurrency responds to recent batch latency and failures instead of blindly opening the maximum number of Chromium pages.
+- Standard/Quick no longer wait for full network-idle on every page.
+- Video/media and known analytics/tracking requests are skipped outside Deep mode; intentionally blocked requests are excluded from reliability failures.
+- Repeated route templates use a shorter stabilization window while still running the same assertions.
+- Screenshots remain evidence-on-failure; Quick mode captures them only for critical/high findings.
+- ETA uses recent crawl batches rather than startup/Flow QA time.
+
+---
+
 # BugHunt — Playwright crawler with PostgreSQL history and accounts
 
 BugHunt is now a working full-stack website quality scanner. The Node API opens public pages in Chromium, crawls same-origin links, and returns a prioritized report to the responsive front end.
@@ -217,7 +238,7 @@ Fixed a runtime ReferenceError in the scan queue environment payload (`maxConcur
 - Product/cart discovery is semantic and URL-aware, with manual/not-applicable fallback when a site does not expose the required public controls.
 
 
-## v0.9.0 — graceful scan budgets
+## v0.9.1 — graceful scan budgets
 
 - Flow QA runs before the large site crawl, so Home → Search → Product → Cart evidence is not lost on large sites.
 - A scan now stops scheduling new pages before the hard worker timeout and saves the completed results instead of failing the whole scan.
@@ -226,7 +247,7 @@ Fixed a runtime ReferenceError in the scan queue environment payload (`maxConcur
 - `/health` exposes both values.
 
 
-## v0.9.0 Adaptive Flow QA
+## v0.9.1 Adaptive Flow QA
 
 BugHunt now profiles the public product before selecting a specialized flow instead of assuming every site is e-commerce. Education sites use a safe `Home → Courses → Search/Filter → Course → Enroll entry` journey. E-commerce/marketplace sites continue to use `Home → Search → Product → Cart`. SaaS/content/generic sites retain navigation, search, and mobile checks without reporting a missing cart as a defect. The report records the detected site type and confidence.
 
@@ -234,3 +255,19 @@ BugHunt now profiles the public product before selecting a specialized flow inst
 ## v0.9 — Evidence & Replay
 
 BugHunt now records Playwright tracing (DOM snapshots + screenshots), per-page video, screenshot evidence for pages with findings, and bounded console/network diagnostics. Artifacts are exposed only through the authenticated/shared report route. The default artifact directory is local and ephemeral; production should move this adapter to S3 or Cloudflare R2 before relying on long-term Replay retention.
+
+
+## v0.9.3 — stable crawl ETA
+
+- ETA is calculated from crawl time only; Chromium startup, discovery, and Flow QA are excluded.
+- ETA is hidden until at least 4 pages (or two concurrency batches) provide a useful sample.
+- ETA is capped by the remaining scan time budget and marked `budget` when the full crawl is unlikely to finish before the safe stop.
+- Early scans show an explicit sampling indicator instead of a misleading multi-hour estimate.
+
+
+## v0.9.3 — smooth live scan telemetry
+
+- Elapsed is now a client-side monotonic timer that updates every second independently of backend polling.
+- Progress events can no longer reset elapsed time backwards or make it jump.
+- Checks and issue counters animate to new server values instead of snapping abruptly.
+- ETA remains backend-derived because it depends on real crawl throughput.
