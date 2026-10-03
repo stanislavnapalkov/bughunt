@@ -2,10 +2,10 @@ import {mkdir,writeFile,readFile,rm} from 'node:fs/promises';
 import {join} from 'node:path';
 import {createCipheriv,randomBytes} from 'node:crypto';
 import {pinnedFetch,targetUrl,redact,safeUrl} from './policy.mjs';
-import {browserOptions} from './browser-options.mjs';
+import {launchBrowser,closeBrowser} from './browser-options.mjs';
 export async function execute(job,dir,key,signal){
  const {chromium,firefox,webkit}=await import('playwright');const {default:AxeBuilder}=await import('@axe-core/playwright');
- const browser=await ({chromium,firefox,webkit}[job.browser]).launch(browserOptions(job.browser));
+ const browser=await launchBrowser({chromium,firefox,webkit}[job.browser],job.browser);
  signal.addEventListener('abort',()=>void browser.close(),{once:true});const scratch=join(dir,'working');await mkdir(scratch,{recursive:true,mode:0o700});
  const viewport=job.device==='mobile'?{width:390,height:844}:job.device==='tablet'?{width:820,height:1180}:{width:1440,height:900};
  const observations=[],artifacts=[];
@@ -29,7 +29,7 @@ export async function execute(job,dir,key,signal){
  try{await save(`trace-${attempt}.zip`,await readFile(trace),'application/zip')}catch{}
  if(video){try{await save(`video-${attempt}.webm`,await readFile(await video.path()),'video/webm')}catch{}}
  observation.durationMs=Date.now()-start;observations.push(observation);
- }}finally{await browser.close();await rm(scratch,{recursive:true,force:true});}
+ }}finally{await closeBrowser(browser);await rm(scratch,{recursive:true,force:true});}
  const counts={};for(const r of observations)for(const c of r.checks||[])if(!c.pass)counts[c.id]=(counts[c.id]||0)+1;
  return {methodology:'bughunt-browser/0.3',browser:job.browser,browserVersion:browser.version(),os:process.platform,device:job.device,viewport,colorScheme:job.colorScheme,observations,artifacts,reproducibility:Object.entries(counts).map(([id,failures])=>({id,failures,attempted:job.repeats,completed:observations.filter(o=>!o.error).length})),limitations:['Synthetic viewport, not a real device or Safari certification.','No forms, authentication, payment or destructive actions. POST and WebSockets are blocked.','Pinned HTTP interception changes performance and session behavior. Timing is not Core Web Vitals.','Automated accessibility findings require human review; no conformance claim.','Trace and video may contain page content. Artifacts are private, encrypted at rest and expire after 24 hours.']};
 }

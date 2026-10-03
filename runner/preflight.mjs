@@ -4,14 +4,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { chromium, firefox, webkit } from 'playwright';
 import AxeBuilder from '@axe-core/playwright';
-import { browserOptions } from './browser-options.mjs';
+import { launchBrowser, closeBrowser } from './browser-options.mjs';
 
 // No external target, token, or production data is used in this deployment probe.
 if (process.getuid?.() === 0) throw Error('Browser preflight must run as non-root.');
 const dir = await mkdtemp(join(tmpdir(), 'bughunt-preflight-'));
 try {
   for (const [name, type] of Object.entries({ chromium, firefox, webkit })) {
-    const browser = await type.launch(browserOptions(name));
+    const browser = await launchBrowser(type, name);
     try {
       const context = await browser.newContext({
         serviceWorkers: 'block', permissions: [], acceptDownloads: false,
@@ -38,6 +38,6 @@ try {
       assert((await readFile(trace)).length > 100, 'trace must be recorded');
       assert(video && (await readFile(await video.path())).length > 100, 'video must be recorded');
       console.log(JSON.stringify({ browser: name, version: browser.version(), preflight: 'passed' }));
-    } finally { await browser.close(); }
+    } finally { await closeBrowser(browser); }
   }
 } finally { await rm(dir, { recursive: true, force: true }); }
