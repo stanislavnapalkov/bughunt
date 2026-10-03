@@ -40,3 +40,27 @@ The preflight verifies browser plumbing, not the complete scanner or Render
 compatibility. CI uses network-disabled local fixtures. A real authorized scan
 and host lifecycle tests are still required. No full platform or public
 arbitrary-target isolation claim is made.
+
+## Compatibility probe observed on 2026-10-03
+
+- Render service: `bughunt-browser-runner` (`srv-db0nc3navr4c738ghvcg`).
+- Deployment: `dep-db0nc3vavr4c738gi09g`, source `e694faffb2ad0956fa4beeea38862c7ee6f65d2a`.
+- Free Oregon instance: 0.1 CPU / 512 MB; auto-deploy off.
+- Probe-only Docker command: `node preflight.mjs`. No server listener,
+  credentials, allowed origins, or real scan targets were configured.
+- Logs confirmed all fixture checks passed:
+  Chromium 153.0.8010.12 at 21:40:50 UTC;
+  Firefox 155.0 at 21:42:13 UTC;
+  WebKit 26.6 at 21:42:37 UTC.
+- Render reports "Application exited early" because this one-shot command exits
+  after its checks instead of running a web server. This is not a live scan API.
+- Chromium used unchanged `chromiumSandbox: true` and a non-root image user.
+  This proves the tested browser startup/artifact path, not all production
+  isolation guarantees or external-site behavior.
+
+Next: obtain approval for paid compute and durable storage, configure runtime
+secrets and authorized origins, restore the Dockerfile CMD, and verify the
+persistent volume and full job lifecycle before connecting the Site.
+Proposed pilot: one 1-CPU / 2-GB instance ($25/month displayed in Dashboard)
+plus 1-GB disk ($0.25/month at current published rate), before taxes and any
+usage-based charges. No paid upgrade has been made.
