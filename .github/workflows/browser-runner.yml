@@ -1,0 +1,32 @@
+name: Browser runner Docker validation
+on:
+  push:
+    branches: [fresh/browser-runner]
+    paths: ['runner/**', '.github/workflows/browser-runner.yml']
+  pull_request:
+    paths: ['runner/**', '.github/workflows/browser-runner.yml']
+permissions:
+  contents: read
+concurrency:
+  group: browser-runner-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  validate:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build pinned browser image
+        run: docker build --tag bughunt-runner:ci runner
+      - name: Policy tests
+        run: docker run --rm --network none bughunt-runner:ci node --test policy.test.mjs
+      - name: Real browsers, axe, screenshot, video and trace
+        run: >-
+          docker run --rm --init --network none --read-only
+          --cap-drop ALL --security-opt no-new-privileges
+          --security-opt seccomp=runner/seccomp_profile.json
+          --cpus 2 --memory 3g --pids-limit 256 --shm-size 1g
+          --tmpfs /tmp:size=512m,mode=1777
+          bughunt-runner:ci node preflight.mjs

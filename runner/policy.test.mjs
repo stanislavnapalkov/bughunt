@@ -1,0 +1,5 @@
+import {test} from 'node:test';import assert from 'node:assert/strict';import {publicAddress,targetUrl,pinnedFetch,redact,safeUrl} from './policy.mjs';
+test('private and reserved IPs are refused',()=>{for(const ip of ['127.0.0.1','169.254.169.254','10.1.2.3','192.168.1.1','::1','::ffff:127.0.0.1','2001:db8::1'])assert.equal(publicAddress(ip),false);assert.equal(publicAddress('93.184.216.34'),true)});
+test('action, sensitive and local URLs fail closed',()=>{for(const u of ['file:///etc/passwd','https://127.0.0.1','https://example.com/%64elete','https://example.com/?token=secret','https://user:pass@example.com'])assert.throws(()=>targetUrl(u))});
+test('DNS checks precede any transport connection',async()=>{await assert.rejects(pinnedFetch('https://example.com',{resolve:async()=>[{address:'127.0.0.1',family:4}]}),/Private/);await assert.rejects(pinnedFetch('https://example.com',{method:'POST'}),/Write methods/)});
+test('network URLs omit query and basic secret patterns are redacted',()=>{assert.equal(safeUrl('https://example.com/?private=value'),'https://example.com/');assert.equal(redact('mail a@b.com Bearer abc.secret'),'mail [email] Bearer [redacted]')});

@@ -1,0 +1,27 @@
+services:
+  runner:
+    build: .
+    init: true
+    restart: unless-stopped
+    user: pwuser
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+      - seccomp=./seccomp_profile.json
+    cpus: 2
+    mem_limit: 3g
+    pids_limit: 256
+    shm_size: 1gb
+    tmpfs:
+      - /tmp:size=512m,mode=1777
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - evidence:/data
+    environment:
+      RUNNER_TOKEN: ${RUNNER_TOKEN:?Set a random 32+ character token}
+      ARTIFACT_KEY: ${ARTIFACT_KEY:?Set 32 random bytes as 64 hex characters}
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:?Set explicit HTTPS origins you own}
+volumes:
+  evidence:
