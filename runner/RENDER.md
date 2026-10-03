@@ -64,3 +64,21 @@ persistent volume and full job lifecycle before connecting the Site.
 Proposed pilot: one 1-CPU / 2-GB instance ($25/month displayed in Dashboard)
 plus 1-GB disk ($0.25/month at current published rate), before taxes and any
 usage-based charges. No paid upgrade has been made.
+
+## Free pilot (user selected Free on 2026-10-03)
+
+No paid compute or disk is authorized. Use the existing Free service, keep
+auto-deploy off, and restore Dockerfile CMD after the one-shot compatibility
+probe. Set STORAGE_MODE=ephemeral explicitly. Jobs and artifacts may disappear
+on sleep/restart/redeploy; this does not satisfy durable recovery requirements.
+The Site retains report JSON once it has retrieved it; binary evidence remains
+on this ephemeral runner and must be downloaded before expiry/restart.
+
+DEMO_ORIGIN may enable a fixed, public /demo fixture with one intentional empty
+button. It contains no user data and grants no unauthenticated scan API access.
+Initially allow only the runner's own HTTPS origin for this demo. Add an external
+origin only after the operator authorizes its use. All scan routes still require
+the bearer token and enforce the explicit origin list and SSRF policy.
+
+This free pilot supersedes the paid-storage requirement only for a clearly
+labelled ephemeral trial, not for production persistence or public multi-tenancy.
