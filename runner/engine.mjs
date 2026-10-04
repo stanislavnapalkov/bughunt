@@ -17,7 +17,7 @@ export async function execute(job,dir,key,signal){
  signal.addEventListener('abort',()=>void browser.close(),{once:true});const scratch=join(dir,'working');await mkdir(scratch,{recursive:true,mode:0o700});
  report.browserVersion=browser.version();
  const heartbeat=setInterval(()=>void checkpoint().catch(()=>{}),5000);
- async function save(name,bytes,mime){if(bytes.length>64_000_000)throw Error('Artifact size limit exceeded');const nonce=randomBytes(12),cipher=createCipheriv('aes-256-gcm',key,nonce);const encrypted=Buffer.concat([nonce,cipher.update(bytes),cipher.final(),cipher.getAuthTag()]);await writeFile(join(dir,name+'.enc'),encrypted,{mode:0o600});artifacts.push({name,mime,bytes:bytes.length});await checkpoint();}
+ async function save(name,bytes,mime){if(!bytes.length)throw Error('Artifact is empty');if(bytes.length>64_000_000)throw Error('Artifact size limit exceeded');const nonce=randomBytes(12),cipher=createCipheriv('aes-256-gcm',key,nonce);const encrypted=Buffer.concat([nonce,cipher.update(bytes),cipher.final(),cipher.getAuthTag()]);await writeFile(join(dir,name+'.enc'),encrypted,{mode:0o600});artifacts.push({name,mime,bytes:bytes.length});await checkpoint();}
  try{for(let attempt=1;attempt<=job.repeats;attempt++){
  attemptNumber=attempt;await stage('create-context');
  if(signal.aborted)throw Error('Cancelled');const start=Date.now(),network=[],consoleEvents=[],pageErrors=[];let requestCount=0,totalBytes=0;
@@ -29,7 +29,7 @@ export async function execute(job,dir,key,signal){
  page.on('console',msg=>{if(consoleEvents.length<80&&['error','warning'].includes(msg.type()))consoleEvents.push({type:msg.type(),text:redact(msg.text())})});page.on('pageerror',e=>{if(pageErrors.length<30)pageErrors.push(redact(e.message))});
  let observation={attempt,url:job.url,startedAt:new Date().toISOString(),status:'running',checks:[],network,console:consoleEvents,pageErrors};observations.push(observation);
  try{await stage('navigation');const response=await page.goto(job.url,{waitUntil:'domcontentloaded'});await page.waitForLoadState('load',{timeout:5000}).catch(()=>{});
- observation.httpStatus=response?.status()||0;observation.finalUrl=safeUrl(page.url());await stage('dom-checks');
+ observation.checks=[{id:'http',pass:!!response&&response.status()<400}];observation.httpStatus=response?.status()||0;observation.finalUrl=safeUrl(page.url());await stage('dom-checks');
  const dom=await bounded(()=>page.evaluate(()=>({title:document.title,lang:document.documentElement.lang,overflow:document.documentElement.scrollWidth>innerWidth+1,brokenImages:[...document.images].filter(i=>i.complete&&i.naturalWidth===0).slice(0,20).map(i=>i.currentSrc),h1:document.querySelectorAll('h1').length,timings:performance.getEntriesByType('navigation').map(n=>({domContentLoaded:n.domContentLoadedEventEnd,load:n.loadEventEnd,responseStart:n.responseStart}))})),10000,'DOM inspection');
  observation.dom=dom;observation.checks=[{id:'http',pass:!!response&&response.status()<400},{id:'title',pass:!!dom.title.trim()},{id:'language',pass:!!dom.lang.trim()},{id:'horizontal-overflow',pass:!dom.overflow},{id:'broken-images',pass:dom.brokenImages.length===0},{id:'uncaught-js',pass:pageErrors.length===0}];
  await stage('screenshot');
@@ -40,10 +40,10 @@ export async function execute(job,dir,key,signal){
  observation.status='complete';
  }catch(e){observation.error=redact(e.message);observation.failedPhase=phase;observation.status='partial';}
  await checkpoint();await stage('finalize-evidence');
- const video=page.video();const trace=join(scratch,`trace-${attempt}.zip`);await bounded(()=>context.tracing.stop({path:trace}),10000,'Trace finalization').catch(e=>{observation.traceError=redact(e.message)});
- await bounded(()=>context.close(),10000,'Context close').catch(e=>{observation.videoError=redact(e.message)});
- try{await save(`trace-${attempt}.zip`,await readFile(trace),'application/zip')}catch{}
- if(video){try{await save(`video-${attempt}.webm`,await readFile(await bounded(()=>video.path(),5000,'Video finalization')),'video/webm')}catch{}}
+ const video=page.video();const trace=join(scratch,`trace-${attempt}.zip`);let traceReady=false,videoReady=false;await bounded(()=>context.tracing.stop({path:trace}),10000,'Trace finalization').then(()=>{traceReady=true}).catch(e=>{observation.traceError=redact(e.message)});
+ await bounded(()=>context.close(),10000,'Context close').then(()=>{videoReady=true}).catch(e=>{observation.videoError=redact(e.message)});
+ if(traceReady)try{await save(`trace-${attempt}.zip`,await readFile(trace),'application/zip')}catch{}
+ if(video&&videoReady){try{await save(`video-${attempt}.webm`,await readFile(await bounded(()=>video.path(),5000,'Video finalization')),'video/webm')}catch{}}
  observation.durationMs=Date.now()-start;await checkpoint();
  }}finally{clearInterval(heartbeat);await stage('close-browser');await bounded(()=>closeBrowser(browser),10000,'Browser close').catch(()=>{});await rm(scratch,{recursive:true,force:true});}
  report.partial=observations.length!==job.repeats||observations.some(o=>o.status!=='complete');await stage('finished');return report;
