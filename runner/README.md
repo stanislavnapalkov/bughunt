@@ -39,3 +39,7 @@ The Site verifies user ownership before calling these endpoints. Runner keys nev
 ## Validation status
 
 Policy unit tests and syntax checks run in this workspace. Site integration tests use a controlled runner HTTP fixture, not a live Playwright service. Before enabling for regular use, build the Docker image and verify browser launch, queue restart, cancellation, encrypted evidence readback and retention on the deployment host. Do not use `--no-sandbox` to work around a failed sandbox launch.
+
+## Incremental reports (0.3.2)
+
+Encrypted, atomically replaced checkpoints are written before browser launch, at each stage, and every five seconds during execution. GET /jobs/:id returns the last checkpoint while running, after cancellation, and after a timeout. Only fully saved artifacts are advertised and downloadable. The 180-second job ceiling remains; DOM, accessibility, and evidence-finalization operations also have bounded waits. Missing assertions are not passes. Interrupted jobs are marked failed on restart instead of silently mixing evidence from a new attempt. On Free, checkpoints and artifacts still disappear if the host discards its ephemeral disk. The Site saves fetched JSON checkpoints; keep its report open or download JSON.
